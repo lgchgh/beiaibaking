@@ -579,21 +579,52 @@ function parseAiJson(text) {
 }
 
 async function aiGenerate(systemPrompt, userPrompt, options = {}) {
-  const payload = {
-    model:       options.model,
-    max_tokens:  options.maxTokens || 2600,
-    temperature: 1.3,
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user',   content: userPrompt  },
-    ],
-  };
-  if (options.jsonMode) payload.response_format = { type: 'json_object' };
-  const res = await options.client.chat.completions.create(payload);
-  const text = res.choices[0]?.message?.content || '';
-  const parsed = parseAiJson(text);
-  if (parsed) return parsed;
-  throw new Error(`AI returned invalid JSON: ${text.slice(0, 200)}`);
+  // DeepSeek V4 enables thinking by default. For structured JSON tasks the
+  // reasoning tokens can consume a small max_tokens budget before any final
+  // content is produced. Use non-thinking mode for these publishing outputs.
+  const isDeepSeek = options.client === deepseekClient;
+  const maxAttempts = options.jsonMode ? 3 : 2;
+  let lastIssue = 'unknown';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const payload = {
+      model: options.model,
+      max_tokens: Math.max(options.maxTokens || 2600, options.jsonMode ? 3500 : 2600),
+      temperature: options.jsonMode ? 0.3 : 1.3,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    };
+    if (isDeepSeek) payload.thinking = { type: 'disabled' };
+    if (options.jsonMode) payload.response_format = { type: 'json_object' };
+
+    if (attempt > 1) {
+      payload.max_tokens += 1200;
+      payload.temperature = options.jsonMode ? 0.1 : 0.7;
+      payload.messages[1].content += '\n\nRETRY: The previous response was empty, truncated, or not valid JSON. Return one COMPLETE JSON object with the exact requested fields, without Markdown or commentary. Do not invent facts.';
+    }
+
+    // Network/authentication errors are handled by the SDK/outer workflow.
+    // Only retry a well-formed API response with unusable JSON here.
+    const res = await options.client.chat.completions.create(payload);
+    const choice = res.choices?.[0];
+    const finish = choice?.finish_reason || 'unknown';
+    const content = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+    const parsed = parseAiJson(content);
+    if (finish !== 'length' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+
+    lastIssue = `finish_reason=${finish}, content_length=${content.length}`;
+    // Do not retry content-filtered output or deliberately aborted responses.
+    if (finish === 'content_filter' || finish === 'aborted') break;
+    if (attempt < maxAttempts) {
+      console.warn(`[ai] ${options.model}: unusable JSON (${lastIssue}); retry ${attempt + 1}/${maxAttempts}`);
+      await sleep(1500 * attempt);
+    }
+  }
+  throw new Error(`AI returned invalid/empty JSON after retry (${options.model}; ${lastIssue})`);
 }
 
 function validateGeneratedPost(post, type, publishedDate) {
