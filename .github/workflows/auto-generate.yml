@@ -43,6 +43,8 @@ jobs:
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GROK_API_KEY:     ${{ secrets.GROK_API_KEY }}
+          GEMINI_API_KEY:   ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL:     ${{ vars.GEMINI_MODEL }}
           TAVILY_API_KEY:   ${{ secrets.TAVILY_API_KEY }}
           BEIAI_API_URL:    ${{ secrets.BEIAI_API_URL }}
           CRON_SECRET:      ${{ secrets.CRON_SECRET }}
@@ -55,6 +57,8 @@ jobs:
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           GROK_API_KEY:     ${{ secrets.GROK_API_KEY }}
+          GEMINI_API_KEY:   ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL:     ${{ vars.GEMINI_MODEL }}
           TAVILY_API_KEY:   ${{ secrets.TAVILY_API_KEY }}
           BEIAI_API_URL:    ${{ secrets.BEIAI_API_URL }}
           CRON_SECRET:      ${{ secrets.CRON_SECRET }}

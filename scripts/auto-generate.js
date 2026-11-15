@@ -24,12 +24,14 @@ const OpenAI  = require('openai');
 const fs      = require('fs');
 const path    = require('path');
 const { discoverTrendingPastries, supportedName } = require('./trending-pastries');
-const { generateGrokOrFallback } = require('./grok-blog.cjs');
+const { generateGrokOrFallback, requestGrok } = require('./grok-blog.cjs');
+const { createGemini, createEditorial, validAudit, grokAudit } = require('./editorial-quality.cjs');
 
 // ─── Environment & model selection ───────────────────────────────────────────
 
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
 const GROK_API_KEY = String(process.env.GROK_API_KEY || '').trim();
+const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
 const TAVILY_API_KEY   = process.env.TAVILY_API_KEY;
 const BEIAI_API_URL    = String(process.env.BEIAI_API_URL || '').trim();
 const CRON_SECRET      = String(process.env.CRON_SECRET || '').trim();
@@ -72,23 +74,30 @@ const missing = [];
 if (!TAVILY_API_KEY)  missing.push('TAVILY_API_KEY');
 if (!BEIAI_API_URL)   missing.push('BEIAI_API_URL');
 if (!CRON_SECRET)     missing.push('CRON_SECRET');
-if (!DEEPSEEK_API_KEY) missing.push('DEEPSEEK_API_KEY');
-if (!GROK_API_KEY) console.warn('[auto-generate] GROK_API_KEY missing; Blog will use DeepSeek fallback');
+if (!GEMINI_API_KEY) missing.push('GEMINI_API_KEY');
+if (!DEEPSEEK_API_KEY) console.warn('[auto-generate] DEEPSEEK_API_KEY missing; Gemini fallback will be used');
+if (!GROK_API_KEY) console.warn('[auto-generate] GROK_API_KEY missing; Blog will use Gemini fallback');
 
 if (missing.length > 0) {
   console.error('[auto-generate] Missing environment variables:', missing.join(', '));
+  report.warnings.push('Missing environment variables: '+missing.join(', '));
+  saveReport();
   process.exit(1);
 }
 
 console.log(`[auto-generate] Using DeepSeek for news/recipe: ${deepseekModel}`);
-console.log('[auto-generate] Using official grok-4.7 for blog; DeepSeek fallback');
+console.log('[auto-generate] Using official grok-4.7 for blog; Gemini fallback and editorial review');
 
 // ─── AI client setup ──────────────────────────────────────────────────────────
 
 const deepseekClient = new OpenAI({
-  apiKey:  DEEPSEEK_API_KEY,
+  apiKey: DEEPSEEK_API_KEY || 'not-configured',
   baseURL: 'https://api.deepseek.com',
+  timeout: 60000,
+  maxRetries: 2,
 });
+const gemini = createGemini({apiKey:GEMINI_API_KEY, model: String(process.env.GEMINI_MODEL || '').trim()});
+const editorial = createEditorial({gemini, report, deepseekModel});
 
 
 // ─── Seasonal editorial context (private; not an article location) ─────────────
@@ -534,9 +543,11 @@ async function weeklyPastryCandidates(publishDate) {
   try {
     const result = await discoverTrendingPastries({
       search: searchRecentPastries,
-      generate: (systemPrompt, userPrompt) => aiGenerate(systemPrompt, userPrompt, {
-        client: deepseekClient, model: deepseekModel, jsonMode: true, maxTokens: 1100,
-      }),
+      generate: async (systemPrompt, userPrompt) => (await editorial.deepOrGemini({
+        type:'trend', system:systemPrompt, user:userPrompt, maxTokens:4000,
+        validate:v=>Array.isArray(v?.candidates),
+        primary:u=>aiGenerate(systemPrompt,u,{client:deepseekClient,model:deepseekModel,jsonMode:true,maxTokens:3000}),
+      })).value,
       now: new Date(), publishDate,
     });
     // Save sources of each selected candidate for audit, not unsupported search-volume estimates.
@@ -578,6 +589,7 @@ async function aiGenerate(systemPrompt, userPrompt, options = {}) {
   // reasoning tokens can consume a small max_tokens budget before any final
   // content is produced. Use non-thinking mode for these publishing outputs.
   const isDeepSeek = options.client === deepseekClient;
+  if (isDeepSeek && !DEEPSEEK_API_KEY) throw Object.assign(new Error('DeepSeek key missing'), {code:'missing_deepseek_key'});
   const maxAttempts = options.jsonMode ? 3 : 2;
   let lastIssue = 'unknown';
 
@@ -606,8 +618,9 @@ async function aiGenerate(systemPrompt, userPrompt, options = {}) {
     const choice = res.choices?.[0];
     const finish = choice?.finish_reason || 'unknown';
     const content = typeof choice?.message?.content === 'string' ? choice.message.content : '';
+    if (choice?.message?.refusal || finish === 'content_filter') throw Object.assign(new Error('DeepSeek response blocked'), {code:'deepseek_blocked',blocked:true});
     const parsed = parseAiJson(content);
-    if (finish !== 'length' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    if (finish === 'stop' && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !choice?.message?.tool_calls?.length && !choice?.message?.function_call) {
       return parsed;
     }
 
@@ -669,6 +682,21 @@ function productNamedInPost(post, product) {
 
 // ─── Generators ───────────────────────────────────────────────────────────────
 
+async function reviewedArticle({type,system,user,date,product,generated}) {
+  const validate=post=>validateGeneratedPost(post,type,date).length===0 && (!product || productNamedInPost(post,product));
+  const primary=u=>aiGenerate(system,u,{client:deepseekClient,model:deepseekModel,jsonMode:true});
+  const writer=generated || await editorial.deepOrGemini({type,system,user,primary,validate});
+  return editorial.review({type,date,system,user,generated:writer,validate,
+    independentAudit:async (sys,usr)=>{
+      // If Gemini wrote the article, require a second provider before accepting it.
+      if(type!=='blog') return grokAudit({apiKey:GROK_API_KEY,system:sys,user:usr});
+      const value=await aiGenerate(sys,usr,{client:deepseekClient,model:deepseekModel,jsonMode:true,maxTokens:5000});
+      if(!validAudit(value))throw new Error('Invalid independent DeepSeek review');
+      return {value,model:deepseekModel};
+    },
+  });
+}
+
 async function generateNews(monthLabel, publishedDate, memory, usedQueries) {
   console.log(`  [news] ${monthLabel}...`);
 
@@ -722,11 +750,7 @@ Return exactly this JSON:
   "published_date": "${publishedDate}"
 }`;
 
-  const post = await aiGenerate(buildNewsSystemPrompt(), userPrompt, {
-    client: deepseekClient,
-    model: deepseekModel,
-    jsonMode: true,
-  });
+  const post = await reviewedArticle({type:'news',system:buildNewsSystemPrompt(),user:userPrompt,date:publishedDate,product:null});
   if (post) {
     const errors = validateGeneratedPost(post, 'news', publishedDate);
     if (errors.length) throw new Error(`News draft rejected: ${errors.join(', ')}`);
@@ -794,11 +818,7 @@ Return exactly this JSON:
   "published_date": "${publishedDate}"
 }`;
 
-  const post = await aiGenerate(buildRecipeSystemPrompt(angle.cuisine), userPrompt, {
-    client: deepseekClient,
-    model: deepseekModel,
-    jsonMode: true,
-  });
+  const post = await reviewedArticle({type:'recipe',system:buildRecipeSystemPrompt(angle.cuisine),user:userPrompt,date:publishedDate,product:chosenTrend?.product});
   if (post) {
     const errors = validateGeneratedPost(post, 'recipe', publishedDate);
     if (errors.length) throw new Error(`Recipe draft rejected: ${errors.join(', ')}`);
@@ -860,11 +880,26 @@ Return exactly this JSON:
 }`;
 
   const blogSystem = buildBlogSystemPrompt(mood, fmt);
-  const post = await generateGrokOrFallback({
-    apiKey: GROK_API_KEY, system: blogSystem, user: userPrompt, date: publishedDate,
-    fallbackModel: deepseekModel, report,
-    fallback: () => aiGenerate(blogSystem, userPrompt, { client: deepseekClient, model: deepseekModel, jsonMode: true }),
+  const validate=post=>validateGeneratedPost(post,'blog',publishedDate).length===0 && (!chosenTrend || productNamedInPost(post,chosenTrend.product));
+  let fallbackResult=null;
+  const initial = await generateGrokOrFallback({
+    apiKey:GROK_API_KEY,system:blogSystem,user:userPrompt,date:publishedDate,
+    fallbackModel:'gemini-official',report,
+    fallback:async()=>{
+      fallbackResult=await editorial.geminiBlog({system:blogSystem,user:userPrompt,validate});
+      return fallbackResult.value;
+    },
   });
+  const generated={value:initial,model:fallbackResult?.model || report.model_routing?.at(-1)?.used_model || 'grok-4.7',provider:fallbackResult?'gemini':'grok',
+    revise:async u=>fallbackResult
+      ? (await editorial.geminiBlog({system:blogSystem,user:u,validate})).value
+      : (await requestGrok({apiKey:GROK_API_KEY,system:blogSystem,user:u,date:publishedDate,maxTokens:6000})).post,
+  };
+  if(fallbackResult) {
+    const route=report.model_routing?.at(-1);
+    if(route){route.used_model=fallbackResult.model;route.fallback_usage=fallbackResult.usage;}
+  }
+  const post=await reviewedArticle({type:'blog',system:blogSystem,user:userPrompt,date:publishedDate,product:chosenTrend?.product,generated});
   if (post) {
     const errors = validateGeneratedPost(post, 'blog', publishedDate);
     if (errors.length) throw new Error(`Blog draft rejected: ${errors.join(', ')}`);
