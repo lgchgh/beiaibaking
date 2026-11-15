@@ -2,7 +2,7 @@
  * scripts/auto-generate.js
  *
  * Changes in this version:
- *   - Model routing: DeepSeek for news/recipe, Claude Sonnet for blog
+ *   - Model routing: DeepSeek for news/recipe, official Grok for blog (DeepSeek fallback)
  *   - News: formal/professional tone, global focus, no Guangzhou references
  *   - Recipe: formal magazine style, international focus, 7 cuisines (removed Cantonese + SE Asian, added British)
  *   - Blog: relaxed, Nova personal voice, Guangzhou identity kept for logic only
@@ -24,13 +24,12 @@ const OpenAI  = require('openai');
 const fs      = require('fs');
 const path    = require('path');
 const { discoverTrendingPastries, supportedName } = require('./trending-pastries');
+const { generateGrokOrFallback } = require('./grok-blog.cjs');
 
 // ─── Environment & model selection ───────────────────────────────────────────
 
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
-const CLAUDE_API_KEY   = String(process.env.CLAUDE_API_KEY || '').trim();
-const CLAUDE_BASE_URL  = String(process.env.CLAUDE_BASE_URL || 'https://api.apikey.fun/v1').trim();
-const CLAUDE_MODEL     = String(process.env.CLAUDE_MODEL || 'claude-sonnet-5').trim();
+const GROK_API_KEY = String(process.env.GROK_API_KEY || '').trim();
 const TAVILY_API_KEY   = process.env.TAVILY_API_KEY;
 const BEIAI_API_URL    = String(process.env.BEIAI_API_URL || '').trim();
 const CRON_SECRET      = String(process.env.CRON_SECRET || '').trim();
@@ -74,7 +73,7 @@ if (!TAVILY_API_KEY)  missing.push('TAVILY_API_KEY');
 if (!BEIAI_API_URL)   missing.push('BEIAI_API_URL');
 if (!CRON_SECRET)     missing.push('CRON_SECRET');
 if (!DEEPSEEK_API_KEY) missing.push('DEEPSEEK_API_KEY');
-if (!CLAUDE_API_KEY)   missing.push('CLAUDE_API_KEY');
+if (!GROK_API_KEY) console.warn('[auto-generate] GROK_API_KEY missing; Blog will use DeepSeek fallback');
 
 if (missing.length > 0) {
   console.error('[auto-generate] Missing environment variables:', missing.join(', '));
@@ -82,7 +81,7 @@ if (missing.length > 0) {
 }
 
 console.log(`[auto-generate] Using DeepSeek for news/recipe: ${deepseekModel}`);
-console.log(`[auto-generate] Using Claude for blog: ${CLAUDE_MODEL}`);
+console.log('[auto-generate] Using official grok-4.7 for blog; DeepSeek fallback');
 
 // ─── AI client setup ──────────────────────────────────────────────────────────
 
@@ -91,10 +90,6 @@ const deepseekClient = new OpenAI({
   baseURL: 'https://api.deepseek.com',
 });
 
-const claudeClient = new OpenAI({
-  apiKey:  CLAUDE_API_KEY,
-  baseURL: CLAUDE_BASE_URL,
-});
 
 // ─── Seasonal editorial context (private; not an article location) ─────────────
 // Guangzhou is used ONLY as a baseline for practical baking conditions.
@@ -864,10 +859,11 @@ Return exactly this JSON:
   "published_date": "${publishedDate}"
 }`;
 
-  const post = await aiGenerate(buildBlogSystemPrompt(mood, fmt), userPrompt, {
-    client: claudeClient,
-    model: CLAUDE_MODEL,
-    jsonMode: false,
+  const blogSystem = buildBlogSystemPrompt(mood, fmt);
+  const post = await generateGrokOrFallback({
+    apiKey: GROK_API_KEY, system: blogSystem, user: userPrompt, date: publishedDate,
+    fallbackModel: deepseekModel, report,
+    fallback: () => aiGenerate(blogSystem, userPrompt, { client: deepseekClient, model: deepseekModel, jsonMode: true }),
   });
   if (post) {
     const errors = validateGeneratedPost(post, 'blog', publishedDate);
