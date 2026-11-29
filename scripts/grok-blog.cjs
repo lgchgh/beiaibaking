@@ -7,8 +7,14 @@ function validate(post,date) {return post && typeof post==='object' && !Array.is
 async function requestGrok({apiKey,system,user,date,maxTokens=4000,fetchImpl=globalThis.fetch}) {
   if (!apiKey) throw issue('missing_grok_key');
   let res;
-  try { res=await fetchImpl(ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${apiKey}`},signal:AbortSignal.timeout(90000),body:JSON.stringify({model:MODEL,messages:[{role:'system',content:system},{role:'user',content:user+'\nReturn exactly one JSON object, no tools or markdown.'}],max_tokens:maxTokens,response_format:{type:'json_schema',json_schema:{name:'baking_blog',strict:true,schema}}})}); }
-  catch {throw issue('network_or_timeout',true);}
+  const started=Date.now();
+  try { res=await fetchImpl(ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${apiKey}`},signal:AbortSignal.timeout(120000),body:JSON.stringify({model:MODEL,messages:[{role:'system',content:system},{role:'user',content:user+'\nReturn exactly one JSON object, no tools or markdown.'}],max_tokens:maxTokens,response_format:{type:'json_schema',json_schema:{name:'baking_blog',strict:true,schema}}})}); }
+  catch(e){
+    const name=String(e?.name||'UnknownError').slice(0,40);
+    const timedOut=name==='TimeoutError'||name==='AbortError';
+    const ex=issue(timedOut?'timeout_120s':'network_failure',true);
+    ex.elapsed_ms=Date.now()-started;ex.error_name=name;throw ex;
+  }
   if (!res.ok) throw issue(`http_${res.status}`,[408,429,500,502,503,504].includes(res.status));
   let data;
   try {data=await res.json();} catch {throw issue('invalid_response_json',true);}
@@ -23,7 +29,7 @@ async function generateGrokOrFallback({apiKey,system,user,date,fallbackModel,rep
  const route={type:'blog',primary:MODEL,attempts:[],used_model:null,status:'running'}; (report.model_routing ||= []).push(route);
  for(let n=1;n<=2;n++) {
    try {const r=await requestGrok({apiKey,system,user,date,maxTokens:n===1?4000:6000,fetchImpl}); route.attempts.push({attempt:n,model:MODEL,result:'ok',usage:r.usage}); route.used_model=r.model;route.status='generated'; console.log('[blog-model] Grok generated JSON');return r.post;}
-   catch(e) {const why=e.code||'request_error';route.attempts.push({attempt:n,model:MODEL,issue:why});console.warn(`[blog-model] ${MODEL} attempt ${n}: ${why}`);if(e.blocked){route.status='failed';throw e;}if(!e.retryable||n===2)break;await sleep(1500);}
+   catch(e) {const why=e.code||'request_error';route.attempts.push({attempt:n,model:MODEL,issue:why,...(e.elapsed_ms?{elapsed_ms:e.elapsed_ms}:{}),...(e.error_name?{error_name:e.error_name}:{})});console.warn(`[blog-model] ${MODEL} attempt ${n}: ${why}${e.error_name?' ('+e.error_name+')':''}${e.elapsed_ms?' after '+e.elapsed_ms+'ms':''}`);if(e.blocked){route.status='failed';throw e;}if(!e.retryable||n===2)break;await sleep(1500);}
  }
  console.warn(`[blog-model] fallback ${MODEL} -> ${fallbackModel}`);route.fallback_model=fallbackModel;
  try { const post=await fallback(); if(!validate(post,date))throw issue('invalid_fallback_fields');route.used_model=fallbackModel;route.status='generated';return post;}

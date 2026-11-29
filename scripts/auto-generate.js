@@ -25,7 +25,7 @@ const fs      = require('fs');
 const path    = require('path');
 const { discoverTrendingPastries, supportedName } = require('./trending-pastries');
 const { generateGrokOrFallback, requestGrok } = require('./grok-blog.cjs');
-const { createGemini, createEditorial, validAudit, grokAudit } = require('./editorial-quality.cjs');
+const { createGemini, createEditorial, validAudit, grokAudit, assessRecipeSources } = require('./editorial-quality.cjs');
 
 // ─── Environment & model selection ───────────────────────────────────────────
 
@@ -683,9 +683,10 @@ function productNamedInPost(post, product) {
 // ─── Generators ───────────────────────────────────────────────────────────────
 
 async function reviewedArticle({type,system,user,date,product,generated}) {
-  const validate=post=>validateGeneratedPost(post,type,date).length===0 && (!product || productNamedInPost(post,product));
+  const diagnose=post=>{const errors=validateGeneratedPost(post,type,date);if(errors.length===0 && product && !productNamedInPost(post,product))errors.push('title does not identify selected pastry');return errors;};
+  const validate=post=>diagnose(post).length===0;
   const primary=u=>aiGenerate(system,u,{client:deepseekClient,model:deepseekModel,jsonMode:true});
-  const writer=generated || await editorial.deepOrGemini({type,system,user,primary,validate});
+  const writer=generated || await editorial.deepOrGemini({type,system,user,primary,validate,diagnose});
   return editorial.review({type,date,system,user,generated:writer,validate,
     independentAudit:async (sys,usr)=>{
       // If Gemini wrote the article, require a second provider before accepting it.
@@ -764,30 +765,44 @@ Return exactly this JSON:
 async function generateRecipe(monthLabel, publishedDate, memory, usedAngles, trend = null) {
   console.log(`  [recipe] ${monthLabel}...`);
 
-  let research = null;
-  let chosenTrend = trend;
-  if (chosenTrend) {
-    try {
-      research = await tavilySearch(`${chosenTrend.product} recipe baking how to make`, RECIPE_SEARCH_DOMAINS);
-    } catch(e) { console.warn(`  [recipe] trend supporting search failed: ${e.message}`); }
-    if (research && !research.sources.some(s => supportedName(chosenTrend.product, s))) research = null;
-    if (!research) {
-      console.warn('  [recipe] no reliable method sources for trend candidate; use evergreen fallback');
-      chosenTrend = null;
+  // Require procedural evidence *before* asking a model to draft a recipe.
+  // This is a source-excerpt screen, not a claim of verified or tested recipes.
+  let research=null, chosenTrend=trend, angle=null;
+  const checks=report.recipe_source_checks ||= [];
+  const screen=(label,found)=>{
+    const assessment=assessRecipeSources(found);
+    checks.push({topic:label,query:found?.query||null,source_count:assessment.source_count||0,usable_sources:assessment.usable,accepted:assessment.ok,reason:assessment.reason});
+    if(!assessment.ok)console.warn('  [recipe-source] '+label+': '+assessment.reason);
+    return assessment.ok;
+  };
+  if(chosenTrend){
+    try{
+      const found=await tavilySearch(chosenTrend.product+' recipe baking how to make step by step',RECIPE_SEARCH_DOMAINS);
+      if(found && found.sources.some(source=>supportedName(chosenTrend.product,source)) && screen(chosenTrend.product,found)){
+        research=found;angle={cuisine:'pastry',query:chosenTrend.product};
+      }else if(found){
+        if(!found.sources.some(source=>supportedName(chosenTrend.product,source)))checks.push({topic:chosenTrend.product,query:found.query,accepted:false,reason:'product_not_in_sources'});
+      }
+    }catch(e){console.warn('  [recipe] trend search unavailable: '+String(e?.code||e?.name||'search_error'));}
+    if(!research){console.warn('  [recipe] insufficient trend method evidence; trying evergreen recipe topics');chosenTrend=null;}
+  }
+  if(!research){
+    const available=RECIPE_ANGLES.filter(a=>!usedAngles.has(a.cuisine));
+    const candidates=shuffle(available.length?available:RECIPE_ANGLES).slice(0,3);
+    for(const candidate of candidates){
+      for(const query of [candidate.query+' recipe method steps '+monthLabel,candidate.query+' recipe instructions']){
+        try{
+          const found=await tavilySearch(query,RECIPE_SEARCH_DOMAINS);
+          if(found && screen(candidate.cuisine,found)){
+            research=found;angle=candidate;usedAngles.add(candidate.cuisine);break;
+          }
+        }catch(e){console.warn('  [recipe] source search failed: '+String(e?.code||e?.name||'search_error'));}
+        await sleep(600);
+      }
+      if(research)break;
     }
   }
-  const available = RECIPE_ANGLES.filter(a => !usedAngles.has(a.cuisine));
-  const pool = available.length > 0 ? available : RECIPE_ANGLES;
-  const angle = chosenTrend ? { cuisine:'pastry', query:chosenTrend.product } : pickRandom(pool);
-  if (!chosenTrend) {
-    usedAngles.add(angle.cuisine);
-    for (const q of [`${angle.query} ${monthLabel}`, angle.query]) {
-      try { research = await tavilySearch(q, RECIPE_SEARCH_DOMAINS); if (research) break; }
-      catch (e) { console.warn(`  [recipe] search failed: ${e.message}`); }
-      await sleep(1000);
-    }
-  }
-  if (!research) { console.warn(`  [recipe] no attributable sources, skipping`); return null; }
+  if(!research){console.warn('  [recipe] no usable method excerpts across screened topics; no recipe generated');return null;}
 
   const userPrompt = `
 ${angle.cuisine} baking sources from around ${monthLabel}:
@@ -797,6 +812,8 @@ ${research.context}
 ${chosenTrend ? `Chosen product: ${chosenTrend.product}. The title and article must specifically be about this product. Coverage is a topic-discovery hint, NOT proof of rising Google searches. Do not describe it as viral, #1, or a breakout trend without direct source evidence.` : ''}
 
 Evidence rules: Search snippets are not a verified formula and do not establish exact ratios, quantities, temperatures or testing. If insufficient to justify a complete recipe, explicitly create a TECHNIQUE NOTE, not a pretend formula.
+- Do not extrapolate a quoted bake-time range to new pan sizes or portions; do not invent mixing order or causal failure mechanisms that the excerpts do not describe.
+- If the excerpts do not support a concrete sequence, stop rather than invent procedural details.
 
 ${localSeasonEditorialRules(publishedDate)}
 
