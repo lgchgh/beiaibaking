@@ -25,7 +25,7 @@ const fs      = require('fs');
 const path    = require('path');
 const { discoverTrendingPastries, supportedName } = require('./trending-pastries');
 const { generateGrokOrFallback, requestGrok } = require('./grok-blog.cjs');
-const { createGemini, createEditorial, validAudit, grokAudit, assessRecipeSources } = require('./editorial-quality.cjs');
+const { createGemini, createEditorial, validAudit, grokAudit, assessRecipeSources, validateRecipeStructure } = require('./editorial-quality.cjs');
 
 // ─── Environment & model selection ───────────────────────────────────────────
 
@@ -261,6 +261,11 @@ const RECIPE_ANGLES = [
   { cuisine: 'Italian',  query: 'Italian tiramisu cannoli panna cotta authentic recipe' },
   { cuisine: 'American', query: 'American layer cake banana bread carrot cake classic recipe' },
 ];
+// V4: one named dessert per cuisine. Never merge measurements from multiple dishes.
+const RECIPE_DISHES={
+  Korean:'Korean bento cake',Japanese:'Japanese cheesecake',French:'tarte tatin',
+  British:'British scones',Modern:'matcha cookies',Italian:'tiramisu',American:'banana bread',
+};
 
 // Recipe source domains
 const RECIPE_SEARCH_DOMAINS = [
@@ -394,6 +399,7 @@ Write NEWS as a narrowly scoped industry note, not invented breaking news.
 - Anchor important event names, dates, results, quotes, awards and figures to the supplied SOURCE entries. If the evidence is insufficient, omit that claim rather than guessing.
 - Explicitly attribute notable statements to the named organisations or publications in the supplied sources.
 - Distinguish announcement date, event date and article date. Do not turn a historical event into recent news.
+- Treat undated previews and predictions as historical or undated commentary, NOT as current forecasts. Remove old forward-looking claims unless their timing is confirmed.
 - Never claim interviews, attendance, exclusive reporting, firsthand testing, or direct quotations without a source.
 - Focus on what changed and the practical implications for bakers, decorators or training, without made-up forecasts or sales claims.
 - If sources disagree, report only the narrower supportable observation.
@@ -411,16 +417,17 @@ function buildRecipeSystemPrompt(cuisine) {
 
 This is ${cuisine} baking. Be precise and culturally respectful, but do not invent an origin story.
 CRITICAL: Source snippets are not complete, tested recipes. Never make up ingredient weights, precise ratios, yields, temperatures, bake times or personal testing claims.
-- If source evidence explicitly includes a complete workable formula, write a RECIPE with an Ingredients list and numbered Method. Reproduce only the supported measurements in original wording; do not imply Beiai Baking tested it.
-- Otherwise write an explicitly titled TECHNIQUE NOTE, not a complete recipe: focus on one technique, the sequence, sensory cues, common failure causes, and one useful adjustment. Omit unsupported numbers and omit a fabricated ingredients list.
-- Both formats must give a clearly ordered method and what the baker should observe at each step.
+- Write a complete RECIPE only when a single source excerpt documents ingredient quantities plus a method. Never write a stand-alone TECHNIQUE NOTE in the Recipe slot.
+- Use <h2>Ingredients</h2><ul> with at least three distinct measured ingredients and <h2>Method</h2><ol> with at least three steps. Keep units and actual amounts supported by the SAME source; do not combine different published recipes into one formula.
+- If quantities or preparation instructions are not supported, do not improvise plausible values, time, temperature or yield; the research gate should skip that topic.
+- Describe useful observable cues that follow from the evidence, and never imply Beiai Baking personally tested the formula.
 - Use Celsius and Fahrenheit equivalents only when an actual, sourced temperature is available.
 - No generic praise, invented provenance, unsupported food-safety/storage claims, or filler.
 
 BANNED WORDS: ${BANNED_WORDS.join(', ')}
 
 FORMAT: Content must be simple HTML using ONLY <p>, <h2>, <h3>, <strong>, <em>, <ul>, <ol>, <li>; NO attributes, hyperlinks, CSS, Markdown or scripts.
-Use <h2> headings, an <ol> numbered procedure and <li> steps; use <ul> for ingredients ONLY when a complete, evidenced formula exists. No sources section; trusted source links are appended by software.
+Use <h2>Ingredients</h2><ul> with measured ingredients and <h2>Method</h2><ol> with numbered <li> steps; no technique-only substitute. No sources section; trusted source links are appended by software.
 LANGUAGE: US English. Return ONLY valid JSON.`;
 }
 
@@ -457,7 +464,7 @@ function getMonthLabel(monthsAgo) {
 // ─── Tavily search ────────────────────────────────────────────────────────────
 
 // Only the material returned by the search is used. Do not treat snippets as verified facts.
-function collectSources(results, allowedDomains = []) {
+function collectSources(results, allowedDomains = [], maxContentChars = 650) {
   const seen = new Set();
   const allowed = allowedDomains.map(s => s.toLowerCase());
   const out = [];
@@ -480,7 +487,7 @@ function collectSources(results, allowedDomains = []) {
     const published_date = /^\d{4}-\d{2}-\d{2}/.test(rawDate) && !Number.isNaN(Date.parse(rawDate))
       ? rawDate.slice(0, 10) : null;
     if (published_date && Date.parse(published_date) > Date.now() + 86400000) continue;
-    out.push({ title: title.slice(0, 200), url, published_date, content: content.slice(0, 650) });
+    out.push({ title: title.slice(0, 200), url, published_date, content: content.slice(0, maxContentChars) });
     if (out.length >= 4) break;
   }
   return out;
@@ -512,17 +519,17 @@ async function fetchSearchWithRetry(body) {
   throw lastError;
 }
 
-async function tavilySearch(query, domains = []) {
+async function tavilySearch(query, domains = [], advancedRecipe = false) {
   const body = {
     api_key: TAVILY_API_KEY,
     query,
-    search_depth: 'basic',
+    search_depth: advancedRecipe ? 'advanced' : 'basic',
     max_results: 4,
     include_answer: false,
   };
   if (domains.length) body.include_domains = domains;
   const data = await fetchSearchWithRetry(body);
-  const sources = collectSources(data.results, domains);
+  const sources = collectSources(data.results, domains, advancedRecipe ? 2400 : 650);
   if (!sources.length) return null;
   const context = sources.map((r, i) =>
     `[SOURCE ${i + 1}] ${r.title}\nURL: ${r.url}\nPublished: ${r.published_date || 'not provided'}\nSnippet (unverified search excerpt): ${r.content}`
@@ -650,9 +657,7 @@ function validateGeneratedPost(post, type, publishedDate) {
     if (!/<p>/i.test(content) || tags.some(tag => !allowed.test(tag)) || /<!--|<!\w|<\?/i.test(content)) {
       errors.push('content must use simple HTML paragraphs and allowed tags only');
     }
-    if (type === 'recipe' && (!/<h2>/i.test(content) || !/<ol>/i.test(content) || !/<li>/i.test(content))) {
-      errors.push('recipe/technique note requires a heading and numbered steps');
-    }
+    if (type === 'recipe') errors.push(...validateRecipeStructure(post));
     if (type === 'blog' && /\b(?:my clients?|my students?|at my bakery|my paris stage|when i was in paris|i taught a class|i attended the competition|my customer|when i opened my bakery)\b/i.test(content)) {
       errors.push('blog contains unsupported personal-experience claim');
     }
@@ -765,44 +770,60 @@ Return exactly this JSON:
 async function generateRecipe(monthLabel, publishedDate, memory, usedAngles, trend = null) {
   console.log(`  [recipe] ${monthLabel}...`);
 
-  // Require procedural evidence *before* asking a model to draft a recipe.
-  // This is a source-excerpt screen, not a claim of verified or tested recipes.
-  let research=null, chosenTrend=trend, angle=null;
+  // V4 Recipe gate: a single attributable excerpt must contain measured
+  // ingredients and procedure, not just a discussion of baking technique.
+  let research=null,chosenTrend=trend,angle=null,recipeFocus='';
   const checks=report.recipe_source_checks ||= [];
-  const screen=(label,found)=>{
-    const assessment=assessRecipeSources(found);
-    checks.push({topic:label,query:found?.query||null,source_count:assessment.source_count||0,usable_sources:assessment.usable,accepted:assessment.ok,reason:assessment.reason});
-    if(!assessment.ok)console.warn('  [recipe-source] '+label+': '+assessment.reason);
-    return assessment.ok;
+  const dishMatches=(source,dish)=>{
+    const norm=x=>String(x||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+    const hay=norm(String(source?.title||'')+' '+String(source?.content||''));
+    const name=norm(dish);return name&&hay.includes(name);
+  };
+  const relevantResearch=(found,dish)=>{
+    if(!found)return null;
+    const sources=found.sources.filter(x=>dishMatches(x,dish));
+    if(!sources.length)return null;
+    return {...found,sources,context:sources.map((r,i)=>
+      '[SOURCE '+(i+1)+'] '+r.title+'\nURL: '+r.url+'\nPublished: '+(r.published_date||'not provided')+'\nSnippet (unverified excerpt): '+r.content
+    ).join('\n\n---\n\n')};
+  };
+  const screen=(dish,found)=>{
+    const a=assessRecipeSources(found);
+    checks.push({topic:dish,query:found?.query||null,source_count:a.source_count||0,usable_sources:a.usable||0,
+      best_quantities:a.best_quantities||0,best_steps:a.best_steps||0,accepted:a.ok,reason:a.reason});
+    if(!a.ok)console.warn('  [recipe-source] '+dish+': '+a.reason);
+    return a.ok;
   };
   if(chosenTrend){
+    const dish=chosenTrend.product;
     try{
-      const found=await tavilySearch(chosenTrend.product+' recipe baking how to make step by step',RECIPE_SEARCH_DOMAINS);
-      if(found && found.sources.some(source=>supportedName(chosenTrend.product,source)) && screen(chosenTrend.product,found)){
-        research=found;angle={cuisine:'pastry',query:chosenTrend.product};
-      }else if(found){
-        if(!found.sources.some(source=>supportedName(chosenTrend.product,source)))checks.push({topic:chosenTrend.product,query:found.query,accepted:false,reason:'product_not_in_sources'});
-      }
+      const found=await tavilySearch(dish+' complete recipe measured ingredients quantities step by step',RECIPE_SEARCH_DOMAINS,true);
+      const narrowed=relevantResearch(found,dish);
+      if(narrowed&&screen(dish,narrowed)){research=narrowed;recipeFocus=dish;angle={cuisine:'pastry',query:dish};}
+      else checks.push({topic:dish,query:found?.query||null,accepted:false,reason:narrowed?'formula_not_found':'product_not_in_sources'});
     }catch(e){console.warn('  [recipe] trend search unavailable: '+String(e?.code||e?.name||'search_error'));}
-    if(!research){console.warn('  [recipe] insufficient trend method evidence; trying evergreen recipe topics');chosenTrend=null;}
+    if(!research){console.warn('  [recipe] no supported measured trend recipe; trying named evergreen recipes');chosenTrend=null;}
   }
   if(!research){
     const available=RECIPE_ANGLES.filter(a=>!usedAngles.has(a.cuisine));
-    const candidates=shuffle(available.length?available:RECIPE_ANGLES).slice(0,3);
+    const candidates=shuffle(available.length?available:RECIPE_ANGLES).slice(0,4);
     for(const candidate of candidates){
-      for(const query of [candidate.query+' recipe method steps '+monthLabel,candidate.query+' recipe instructions']){
+      const dish=RECIPE_DISHES[candidate.cuisine];
+      for(const query of [dish+' complete baking recipe ingredients weights method',dish+' measured ingredients quantities detailed recipe steps']){
         try{
-          const found=await tavilySearch(query,RECIPE_SEARCH_DOMAINS);
-          if(found && screen(candidate.cuisine,found)){
-            research=found;angle=candidate;usedAngles.add(candidate.cuisine);break;
+          const found=await tavilySearch(query,RECIPE_SEARCH_DOMAINS,true);
+          const narrowed=relevantResearch(found,dish);
+          if(narrowed&&screen(dish,narrowed)){
+            research=narrowed;recipeFocus=dish;angle=candidate;usedAngles.add(candidate.cuisine);break;
           }
+          if(!narrowed)checks.push({topic:dish,query,accepted:false,reason:'dish_not_in_sources'});
         }catch(e){console.warn('  [recipe] source search failed: '+String(e?.code||e?.name||'search_error'));}
         await sleep(600);
       }
       if(research)break;
     }
   }
-  if(!research){console.warn('  [recipe] no usable method excerpts across screened topics; no recipe generated');return null;}
+  if(!research){console.warn('  [recipe] no source excerpt with measured ingredients and method; no recipe generated');return null;}
 
   const userPrompt = `
 ${angle.cuisine} baking sources from around ${monthLabel}:
@@ -811,16 +832,16 @@ ${research.context}
 
 ${chosenTrend ? `Chosen product: ${chosenTrend.product}. The title and article must specifically be about this product. Coverage is a topic-discovery hint, NOT proof of rising Google searches. Do not describe it as viral, #1, or a breakout trend without direct source evidence.` : ''}
 
-Evidence rules: Search snippets are not a verified formula and do not establish exact ratios, quantities, temperatures or testing. If insufficient to justify a complete recipe, explicitly create a TECHNIQUE NOTE, not a pretend formula.
+Evidence rules: Snippets are unverified excerpts. Use only the measured formula and method actually shown within ONE source. Do not combine sources or invent ingredients, ratios, temperatures, bake times, yields or testing. A partial formula is not sufficient for a publishable Recipe.
 - Do not extrapolate a quoted bake-time range to new pan sizes or portions; do not invent mixing order or causal failure mechanisms that the excerpts do not describe.
 - If the excerpts do not support a concrete sequence, stop rather than invent procedural details.
 
 ${localSeasonEditorialRules(publishedDate)}
 
-Write a useful ${angle.cuisine} recipe or technique note for Beiai Baking:
-- Choose one specific dish and one practical objective (texture, mixing, stability, failure prevention).
-- If a complete formula is unambiguously supported by the supplied material: use <h2>Ingredients</h2><ul><li>...</li></ul> followed by <h2>Method</h2><ol><li>...</li></ol>.
-- Otherwise call the article a Technique Note in its title, omit specific unsourced quantities and give <h2>Technique Steps</h2><ol><li>...</li></ol>, <h2>What to Watch For</h2> and troubleshooting.
+Write a complete, measured ${angle.cuisine} recipe for Beiai Baking.
+Specific required dish: ${recipeFocus}. Do not switch to another cake or dish.
+- Use <h2>Ingredients</h2><ul><li>...</li></ul> with each line containing a source-supported amount, and <h2>Method</h2><ol><li>...</li></ol> with at least three concrete steps.
+- Support all amounts and critical instructions with the same cited formula. NEVER create a Technique Note in the Recipe slot.
 - Describe visual or texture cues in every step, keeping the process actionable.
 - Do not invent storage advice, yields or any claims that Beiai Baking tested the process.
 - Do not force a seasonal hook into an evergreen dish, and never make unverified seasonal availability claims.
@@ -828,14 +849,14 @@ Write a useful ${angle.cuisine} recipe or technique note for Beiai Baking:
 
 Return exactly this JSON:
 {
-  "title": "precise recipe or technique title under 80 chars",
+  "title": "specific recipe title under 80 chars",
   "excerpt": "1–2 authoritative sentences under 180 chars",
-  "content": "HTML technique note or evidenced recipe with h2, ol and li tags",
+  "content": "complete HTML Recipe with Ingredients ul and Method ol",
   "type": "recipe",
   "published_date": "${publishedDate}"
 }`;
 
-  const post = await reviewedArticle({type:'recipe',system:buildRecipeSystemPrompt(angle.cuisine),user:userPrompt,date:publishedDate,product:chosenTrend?.product});
+  const post = await reviewedArticle({type:'recipe',system:buildRecipeSystemPrompt(angle.cuisine),user:userPrompt,date:publishedDate,product:recipeFocus});
   if (post) {
     const errors = validateGeneratedPost(post, 'recipe', publishedDate);
     if (errors.length) throw new Error(`Recipe draft rejected: ${errors.join(', ')}`);
