@@ -47,32 +47,104 @@ function createGemini({apiKey,model='',fetchImpl=globalThis.fetch,sleep=pause}={
     if(!selected)throw error('no_supported_gemini_model');
     console.log('[gemini] selected '+selected);return selected;
   }
-  async function generate(system,user,{validate=()=>true,diagnose,maxTokens=6000}={}){
-    let last, lastFieldErrors=[];
+  async function generate(system,user,{validate=()=>true,diagnose,maxTokens=6000,audit=false}={}){
+    let last, lastFieldErrors=[], schemaEnabled=audit;
+    const attempts=[];
+    let materialFindings=false;
     for(let n=1;n<=2;n++){
       try {
         const id=await getModel();
-        const retryHint=n>1&&lastFieldErrors.length?'\n\nVALIDATION FAILED: '+lastFieldErrors.join('; ')+'\nFix only the stated field issues. For HTML content, use bare <p>, <h2>, <h3>, <strong>, <em>, <ul>, <ol>, and <li> tags; no attributes, <div>, <br>, markdown, or code fences. Keep actual ingredients and methods unchanged; never invent unsupported facts.':'';
-        const payload={systemInstruction:{parts:[{text:system}]},contents:[{role:'user',parts:[{text:user+retryHint+'\nReturn exactly one valid JSON object, no markdown.'}]}],generationConfig:{responseMimeType:'application/json',maxOutputTokens:n===1?maxTokens:Math.ceil(maxTokens*1.5)}};
+        const retryHint=n>1&&lastFieldErrors.length?'\n\nVALIDATION FAILED: '+lastFieldErrors.join('; ')+(audit?'\nReturn a complete editorial audit, not an article. Preserve every substantive finding and severity. Use exactly five integer scores from 0 to 100 and an issues array (at most 12 concise distinct findings, each problem/fix at most 600 characters). Do not invent scores, suppress material defects, or return an empty issues array merely to satisfy formatting.':'\nFix only the stated field issues. For HTML content, use bare <p>, <h2>, <h3>, <strong>, <em>, <ul>, <ol>, and <li> tags; no attributes, <div>, <br>, markdown, or code fences. Keep actual ingredients and methods unchanged; never invent unsupported facts.'):'';
+        const auditHint=audit?'\nReturn five required integer scores (evidence, technical, usefulness, voice, season) and an issues array with at most 12 distinct findings. Every finding must include severity, criterion, problem and fix. Keep problem and fix each at most 600 characters. Preserve material findings.':'';
+        const payload={systemInstruction:{parts:[{text:system}]},contents:[{role:'user',parts:[{text:user+auditHint+retryHint+'\nReturn exactly one valid JSON object, no markdown.'}]}],generationConfig:{responseMimeType:'application/json',maxOutputTokens:n===1?maxTokens:Math.ceil(maxTokens*1.5),...(schemaEnabled?{responseJsonSchema:AUDIT_SCHEMA}:{})}};
         const data=await request('/models/'+encodeURIComponent(id)+':generateContent',payload);
         const c=data.candidates?.[0],finish=c?.finishReason;
         if(data.promptFeedback?.blockReason||['SAFETY','BLOCKLIST','PROHIBITED_CONTENT','RECITATION','SPII','IMAGE_SAFETY'].includes(finish))throw error('gemini_blocked',{blocked:true});
         const text=(c?.content?.parts||[]).filter(p=>!p.thought&&typeof p.text==='string').map(p=>p.text).join('').trim();
         if(finish!=='STOP'||!text||c?.content?.parts?.some(p=>p.functionCall))throw error('gemini_unusable_response',{retryable:true});
         let value;try{value=JSON.parse(text);}catch{throw error('gemini_invalid_json',{retryable:true});}
-        value=normalizeSafeArticle(value);
+        value=audit?normalizeAudit(value):normalizeSafeArticle(value);
         if(!value||typeof value!=='object'||Array.isArray(value)||!validate(value)){
           lastFieldErrors=typeof diagnose==='function'?(diagnose(value)||[]).map(String).slice(0,8):['article schema/format did not validate'];
-          const bad=error('gemini_invalid_fields',{retryable:true});bad.field_errors=lastFieldErrors;throw bad;
+          const bad=error('gemini_invalid_fields',{retryable:true});bad.field_errors=lastFieldErrors;
+          if(audit){
+            const issues=Array.isArray(value?.issues)?value.issues:[];
+            const severities=issues.map(i=>typeof i?.severity==='string'?i.severity.trim().toLowerCase():'');
+            if(severities.includes('major')||severities.includes('critical'))materialFindings=true;
+            // Never repair an unresolved critical audit into a passing audit.
+            if(severities.includes('critical'))bad.retryable=false;
+          }
+          throw bad;
         }
-        return {value,model:typeof data.modelVersion==='string'&&/^[\w.-]{1,100}$/.test(data.modelVersion)?data.modelVersion:id,usage:{input:data.usageMetadata?.promptTokenCount??null,output:data.usageMetadata?.candidatesTokenCount??null,thinking:data.usageMetadata?.thoughtsTokenCount??null}};
-      }catch(e){last=e;console.warn('[gemini] attempt '+n+': '+codeOf(e));if(!e.retryable||n===2)break;await sleep(1500);}
+        // A malformed earlier response with major findings cannot be
+        // silently replaced by a format retry that simply passes the draft.
+        if(audit&&materialFindings&&assess(value).action==='pass'){
+          throw error('gemini_audit_material_findings_unresolved');
+        }
+        if(audit)attempts.push({attempt:n,status:'ok',schema:schemaEnabled});
+        return {value,...(audit?{audit_attempts:attempts}:{}),model:typeof data.modelVersion==='string'&&/^[\w.-]{1,100}$/.test(data.modelVersion)?data.modelVersion:id,usage:{input:data.usageMetadata?.promptTokenCount??null,output:data.usageMetadata?.candidatesTokenCount??null,thinking:data.usageMetadata?.thoughtsTokenCount??null}};
+      }catch(e){
+        last=e;
+        if(audit){
+          attempts.push({attempt:n,status:'failed',reason:codeOf(e),schema:schemaEnabled,...(e.field_errors?{field_errors:e.field_errors}:{})});
+          e.audit_attempts=attempts;e.material_findings=materialFindings;
+          // Some available model versions reject the optional schema. Retry
+          // once using JSON mode with the same strict local validator.
+          if(schemaEnabled&&codeOf(e)==='gemini_http_400'&&n===1){schemaEnabled=false;e.retryable=true;}
+        }
+        console.warn('[gemini] attempt '+n+': '+codeOf(e));if(!e.retryable||n===2)break;await sleep(1500);
+      }
     }
     throw last;
   }
   return {generate,getModel};
 }
-function validAudit(a){return !!a&&Object.keys(WEIGHTS).every(k=>Number.isInteger(a.scores?.[k])&&a.scores[k]>=0&&a.scores[k]<=100)&&Array.isArray(a.issues)&&a.issues.length<=12&&a.issues.every(i=>i&&['critical','major','minor'].includes(i.severity)&&Object.hasOwn(WEIGHTS,i.criterion)&&typeof i.problem==='string'&&i.problem.trim()&&i.problem.length<=600&&typeof i.fix==='string'&&i.fix.trim()&&i.fix.length<=600);}
+const AUDIT_SCHEMA={type:'object',required:['scores','issues'],properties:{
+  scores:{type:'object',required:Object.keys(WEIGHTS),properties:Object.fromEntries(Object.keys(WEIGHTS).map(k=>[k,{type:'integer',minimum:0,maximum:100}]))},
+  issues:{type:'array',maxItems:12,items:{type:'object',required:['severity','criterion','problem','fix'],properties:{
+    severity:{type:'string',enum:['critical','major','minor']},
+    criterion:{type:'string',enum:Object.keys(WEIGHTS)},problem:{type:'string'},fix:{type:'string'}
+  }}}
+}};
+function normalizeAudit(a){
+  if(!a||typeof a!=='object'||Array.isArray(a))return a;
+  const out={...a};
+  if(a.scores&&typeof a.scores==='object'&&!Array.isArray(a.scores)){
+    out.scores={...a.scores};
+    for(const k of Object.keys(WEIGHTS)){
+      const v=out.scores[k];
+      if(typeof v==='string'&&/^(?:0|[1-9]\d?|100)$/.test(v.trim()))out.scores[k]=Number(v.trim());
+    }
+  }
+  if(Array.isArray(a.issues))out.issues=a.issues.map(i=>{
+    if(!i||typeof i!=='object'||Array.isArray(i))return i;
+    return {...i,...Object.fromEntries(['severity','criterion'].filter(k=>typeof i[k]==='string').map(k=>[k,i[k].trim().toLowerCase()]))};
+  });
+  return out;
+}
+function auditFieldErrors(a){
+  const errors=[];
+  if(!a||typeof a!=='object'||Array.isArray(a))return ['audit must be an object'];
+  for(const k of Object.keys(WEIGHTS)){
+    if(!Number.isInteger(a.scores?.[k])||a.scores[k]<0||a.scores[k]>100)errors.push('scores.'+k+' must be an integer 0..100');
+  }
+  if(!Array.isArray(a.issues))return [...errors,'issues must be an array'];
+  if(a.issues.length>12)errors.push('issues must contain at most 12 findings');
+  for(const [n,i] of a.issues.slice(0,13).entries()){
+    const key='issues['+n+'].';
+    if(!i||typeof i!=='object'||Array.isArray(i)){errors.push('issues['+n+'] must be an object');continue;}
+    if(!['critical','major','minor'].includes(i.severity))errors.push(key+'severity invalid');
+    if(!Object.hasOwn(WEIGHTS,i.criterion))errors.push(key+'criterion invalid');
+    for(const f of ['problem','fix'])if(typeof i[f]!=='string'||!i[f].trim()||i[f].length>600)errors.push(key+f+' must be nonempty and <=600 characters');
+  }
+  return errors;
+}
+function validAudit(a){return auditFieldErrors(a).length===0;}
+function canUsePrimaryBackup(e){
+  if(e?.blocked||e?.material_findings)return false;
+  const c=codeOf(e);
+  return ['gemini_invalid_fields','gemini_invalid_json','gemini_unusable_response','gemini_network_or_timeout','gemini_bad_http_json','gemini_http_408','gemini_http_429'].includes(c)||/^gemini_http_5\d\d$/.test(c);
+}
 function assess(a){
   if(!validAudit(a))throw error('invalid_audit_fields');
   const score=Math.round(Object.entries(WEIGHTS).reduce((sum,[k,w])=>sum+a.scores[k]*w,0)/100);
@@ -199,10 +271,26 @@ function createEditorial({gemini,report,deepseekModel='deepseek-v4-pro',grokMode
       if(!validate(draft))return hold('invalid_draft');
       const data=JSON.stringify({type,planned_date:date,writer_constraints:system,assignment_and_source_excerpts:user,draft});
       let result;
-      try{result=await gemini.generate(REVIEW_SYSTEM,data,{validate:validAudit,maxTokens:5000});}
-      catch(e){record.audit_error=codeOf(e);return hold('audit_unavailable');}
+      try{
+        result=await gemini.generate(REVIEW_SYSTEM,data,{validate:validAudit,diagnose:auditFieldErrors,maxTokens:5000,audit:true});
+      }catch(e){
+        const failure={round,reviewer:'gemini',reason:codeOf(e),...(e.field_errors?{field_errors:e.field_errors}:{}),...(e.audit_attempts?{attempts:e.audit_attempts}:{}),...(e.material_findings?{material_findings:true}:{})};
+        (record.audit_failures ||= []).push(failure);
+        record.audit_error=codeOf(e);
+        // Only an unavailable/invalid audit may use an independent fallback.
+        // Gemini authors still require the usual two-review policy.
+        if(generated.provider==='gemini'||!canUsePrimaryBackup(e)||typeof independentAudit!=='function')return hold('audit_unavailable');
+        try{
+          const backup=await independentAudit(REVIEW_SYSTEM,data);
+          const expected=generated.provider==='grok'?'deepseek':generated.provider==='deepseek'?'grok':'';
+          if(!expected||typeof backup?.model!=='string'||!backup.model.toLowerCase().startsWith(expected+'-')||!validAudit(backup.value))throw error('primary_backup_invalid_or_same_provider');
+          failure.backup_reviewer=backup.model;
+          result={...backup,backup_after:codeOf(e)};
+          console.log('[quality] '+type+' primary backup -> '+backup.model);
+        }catch(backupError){failure.backup_error=codeOf(backupError);return hold('audit_unavailable');}
+      }
       const verdict=assess(result.value);
-      const entry={round,reviewer:result.model,same_provider_as_writer:generated.provider==='gemini',score:verdict.score,action:verdict.action,scores:result.value.scores,issues:result.value.issues,usage:result.usage};record.rounds.push(entry);
+      const entry={round,reviewer:result.model,same_provider_as_writer:generated.provider==='gemini',score:verdict.score,action:verdict.action,scores:result.value.scores,issues:result.value.issues,usage:result.usage,...(result.audit_attempts?{audit_attempts:result.audit_attempts}:{}),...(result.backup_after?{backup_after:result.backup_after}:{})};record.rounds.push(entry);
       console.log('[quality] '+type+' round '+round+': '+verdict.score+' / '+verdict.action);
       // Critical issues in Gemini's first audit remain a hard stop.
       if(verdict.action==='hold')return hold('editorial_rejection');
@@ -251,13 +339,13 @@ function createEditorial({gemini,report,deepseekModel='deepseek-v4-pro',grokMode
   }
   return {deepOrGemini,geminiBlog,review};
 }
-module.exports={createGemini,createEditorial,grokAudit,deepseekAudit,normalizeSafeArticle,htmlTagDiagnostics,canUseBackupReviewer,validAudit,assess,assessRecipeSources,validateRecipeStructure,REVIEW_SYSTEM,repairPrompt,error,codeOf};
+module.exports={createGemini,createEditorial,grokAudit,deepseekAudit,normalizeSafeArticle,htmlTagDiagnostics,canUseBackupReviewer,validAudit,auditFieldErrors,normalizeAudit,canUsePrimaryBackup,assess,assessRecipeSources,validateRecipeStructure,REVIEW_SYSTEM,repairPrompt,error,codeOf};
 if(require.main===module){
   if(process.argv[2]!=='--smoke'){console.error('Only --smoke supported');process.exitCode=1;}else(async()=>{
     const gemini=createGemini({apiKey:process.env.GEMINI_API_KEY,model:process.env.GEMINI_MODEL});
     const result=await gemini.generate('Return a factual JSON object for an API test.','Return {"ok":true}',{validate:v=>v.ok===true,maxTokens:1000});
     const draft={title:'Decorating in a humid kitchen',excerpt:'A practical observation.',content:'<p>Humidity can slow the drying of sugar decorations. Test a small piece before starting the full batch.</p>',type:'blog',published_date:'2026-11-22'};
-    const a=await gemini.generate(REVIEW_SYSTEM,JSON.stringify({type:'blog',planned_date:draft.published_date,assignment:'General evergreen technique, no sources supplied; this is a deliberately short test fixture, not for publication.',draft}),{validate:validAudit,maxTokens:5000});
+    const a=await gemini.generate(REVIEW_SYSTEM,JSON.stringify({type:'blog',planned_date:draft.published_date,assignment:'General evergreen technique, no sources supplied; this is a deliberately short test fixture, not for publication.',draft}),{validate:validAudit,diagnose:auditFieldErrors,maxTokens:5000,audit:true});
     console.log(JSON.stringify({status:'PASS',generation_model:result.model,review_model:a.model,score:assess(a.value).score,action:assess(a.value).action,issues:a.value.issues,usage:a.usage},null,2));
   })().catch(e=>{console.error('EDITORIAL API TEST FAILED: '+codeOf(e));process.exitCode=1;});
 }
