@@ -11,7 +11,7 @@
  *   - Random article counts: news 3-5, recipe 1-3, blog 0-1 per month
  *   - Random dates within month
  *
- * Weekly run: 3 drafts (news + recipe + blog) with distinct UTC weekdays and random
+ * Weekly run: independently attempt up to 3 drafts (news + recipe + blog) on distinct UTC weekdays and random
  * times in [00:00,16:00) UTC; POST to /api/posts for cron ingest; GitHub
  * publish-scheduled triggers unlock at scheduled_publish_at.
  *
@@ -800,7 +800,7 @@ Return exactly this JSON:
     if (errors.length) throw new Error(`News draft rejected: ${errors.join(', ')}`);
     attachReferenceLinks(post, research.sources);
     rememberSources(post, 'news', research.query, research.sources);
-    saveMemory(post);
+    if (isBulk) saveMemory(post);
   }
   return post;
 }
@@ -909,7 +909,7 @@ Return exactly this JSON:
     attachReferenceLinks(post, research.sources);
     rememberSources(post, 'recipe', research.query, research.sources);
     if (chosenTrend) report.trend_discovery.used_recipe = chosenTrend.product;
-    saveMemory(post);
+    if (isBulk) saveMemory(post);
   }
   return post;
 }
@@ -995,7 +995,7 @@ Return exactly this JSON:
       report.trend_discovery.used_blog = chosenTrend.product;
     }
     if(research){attachReferenceLinks(post,research.sources);rememberSources(post,'blog',research.query,research.sources);}
-    saveMemory(post);
+    if (isBulk) saveMemory(post);
   }
   return post;
 }
@@ -1070,7 +1070,7 @@ async function tryWeeklyTopic(type,first,second) {
 }
 
 async function runWeekly() {
-  console.log('[auto-generate] Weekly run (staggered UTC schedule, drafts until publish)...');
+  console.log('[auto-generate] Weekly run (independent article slots, drafts until publish)...');
   const weekMonday = upcomingWeekMondayMidnightUtc(new Date());
   const dayOffsets = pickThreeDistinctDayOffsets();
   const typeOrder = shuffle(['news', 'recipe', 'blog']);
@@ -1081,54 +1081,102 @@ async function runWeekly() {
   });
   console.log('  [plan]', plan.map(p => `${p.type} @ ${p.slot.toISOString()}`).join(' | '));
 
+  // Each slot has its own generation and delivery result. A completed slot
+  // is submitted before the next one starts, never in a shared batch.
+  const slots = report.weekly_slots = plan.map(p => ({
+    type: p.type, date: p.ymd, scheduled_publish_at: p.slot.toISOString(),
+    generation: 'pending', submission: 'not_attempted',
+  }));
   const memory = loadMemory();
-  const posts  = [];
-  const failures = [];
-  const usedQ  = new Set();
-  const usedA  = new Set();
+  const usedQ = new Set();
+  const usedA = new Set();
   const topics = [...BLOG_TOPICS_MASTER, ...BLOG_SEASONAL_TOPICS.map(item => item.topic)];
-  // Search once per weekly batch. The two article types use different products.
-  const trends = await weeklyPastryCandidates(plan[0].ymd);
-  const recipeTrend = trends[0] || null;
-  const blogTrend = trends.find(c => c.product !== recipeTrend?.product) || null;
+  let trends = null;
+  const deliveryFailures = [];
+  saveReport();
 
-  for (const p of plan) {
+  for (const [i,p] of plan.entries()) {
+    const outcome = slots[i];
+    let post;
     await sleep(2000);
     try {
-      if (p.type === 'news') {
-        const post = await tryWeeklyTopic('news',()=>generateNews(p.month,p.ymd,memory,usedQ),()=>generateNews(p.month,p.ymd,memory,usedQ));
-        if (post) {
-          post.published = false;
-          post.scheduled_publish_at = p.slot.toISOString();
-          posts.push(post);
-        }
-      } else if (p.type === 'recipe') {
-        const post = await tryWeeklyTopic('recipe',()=>generateRecipe(p.month,p.ymd,memory,usedA,recipeTrend),()=>generateRecipe(p.month,p.ymd,memory,usedA));
-        if (post) {
-          post.published = false;
-          post.scheduled_publish_at = p.slot.toISOString();
-          posts.push(post);
-        }
-      } else {
-        const post = await tryWeeklyTopic('blog',()=>generateBlog(p.month,p.ymd,memory,topics,blogTrend),()=>generateBlog(p.month,p.ymd,memory,topics));
-        if (post) {
-          post.published = false;
-          post.scheduled_publish_at = p.slot.toISOString();
-          posts.push(post);
+      outcome.generation = 'running';
+      // News has no dependency on trend discovery. Recipe and Blog share
+      // only optional topic suggestions; neither requires the other to pass.
+      if (p.type !== 'news' && trends === null) {
+        try {
+          const found = await weeklyPastryCandidates(p.ymd);
+          trends = Array.isArray(found) ? found : [];
+        } catch(e) {
+          trends = [];
+          report.trend_discovery = {status:'fallback',reason:String(e?.message||e),candidates:[]};
+          console.warn('[trend] fallback to evergreen topics');
         }
       }
-    } catch (e) {
-      failures.push(`${p.type}: ${e.message}`);
-      console.error(`  [${p.type}] ${e.message}`);
+      if (p.type === 'news') {
+        post = await tryWeeklyTopic('news',()=>generateNews(p.month,p.ymd,memory,usedQ),()=>generateNews(p.month,p.ymd,memory,usedQ));
+      } else if (p.type === 'recipe') {
+        const recipeTrend = trends[0] || null;
+        post = await tryWeeklyTopic('recipe',()=>generateRecipe(p.month,p.ymd,memory,usedA,recipeTrend),()=>generateRecipe(p.month,p.ymd,memory,usedA));
+      } else {
+        const recipeTrend = trends[0] || null;
+        const blogTrend = trends.find(c => c.product !== recipeTrend?.product) || null;
+        post = await tryWeeklyTopic('blog',()=>generateBlog(p.month,p.ymd,memory,topics,blogTrend),()=>generateBlog(p.month,p.ymd,memory,topics));
+      }
+      if (!post) {
+        outcome.generation = 'skipped';
+        outcome.reason = 'no_supported_topic';
+        report.warnings.push(`${p.type}: ${outcome.reason}`);
+      } else {
+        post.published = false;
+        post.scheduled_publish_at = p.slot.toISOString();
+        outcome.generation = 'approved';
+        outcome.title = post.title;
+      }
+    } catch(e) {
+      const reason = String(e?.code || e?.message || e);
+      outcome.generation = reason.startsWith('quality_held_') || e?.blocked ? 'held' : 'failed';
+      outcome.reason = reason;
+      report.warnings.push(`${p.type}: ${reason}`);
+      console.warn(`  [${p.type}] generation ${outcome.generation}: ${reason}`);
     }
+    if (outcome.generation !== 'approved') {
+      saveReport();
+      continue;
+    }
+    // Keep submission failures separate from editorial holds. Continue
+    // processing all remaining slots even if the receiver fails.
+    outcome.submission = 'running';
+    saveReport();
+    try {
+      await sendToReceiver([post]);
+      outcome.submission = 'inserted';
+      saveMemory(post);
+      console.log(`  [${p.type}] accepted scheduled draft: ${post.title}`);
+    } catch(e) {
+      const reason = String(e?.message || e);
+      outcome.submission = 'failed';
+      outcome.submission_reason = reason;
+      deliveryFailures.push(`${p.type}: ${reason}`);
+      report.warnings.push(`${p.type} submission: ${reason}`);
+      console.error(`  [${p.type}] submission failed: ${reason}`);
+    }
+    saveReport();
   }
 
-  if (posts.length !== plan.length) failures.push(`generated ${posts.length}/${plan.length} planned drafts`);
-  try { await sendToReceiver(posts); }
-  catch (e) { failures.push(`submission: ${e.message}`); }
-  report.warnings.push(...failures);
-  if (failures.length) throw new Error(`Weekly run incomplete: ${failures.join(' | ')}`);
-  console.log('[auto-generate] Weekly run complete.');
+  const generated = slots.filter(s=>s.generation==='approved').length;
+  const inserted = slots.filter(s=>s.submission==='inserted').length;
+  const status = deliveryFailures.length ? 'submission_error' :
+    inserted===plan.length ? 'complete' : inserted ? 'partial' : 'no_drafts';
+  report.weekly_summary = {status,planned:plan.length,generated,inserted,not_generated:plan.length-generated,submission_failed:deliveryFailures.length};
+  console.log('[auto-generate] Weekly results: '+slots.map(s=>`${s.type}=${s.submission==='inserted'?'inserted':s.submission==='failed'?'submission_failed':s.generation}`).join(' | '));
+  console.log(`[auto-generate] Weekly ${status}: generated ${generated}/${plan.length}, inserted ${inserted}/${plan.length}.`);
+  if (inserted < plan.length) report.warnings.push(`Weekly result: inserted ${inserted}/${plan.length} planned drafts (${status})`);
+  // Partial generation is a normal outcome. Zero submitted articles needs
+  // attention: fail the workflow after all three independent slots finish,
+  // allowing GitHub's failure notifications to alert the maintainer.
+  if (deliveryFailures.length) throw new Error(`Weekly submission error: ${deliveryFailures.join(' | ')}`);
+  if (inserted === 0) throw new Error('Weekly alert: 0/3 articles submitted; inspect weekly_slots and quality/source reports.');
 }
 
 async function runBulk() {
