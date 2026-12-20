@@ -25,7 +25,7 @@ const fs      = require('fs');
 const path    = require('path');
 const { discoverTrendingPastries, supportedName } = require('./trending-pastries');
 const { generateGrokOrFallback, requestGrok } = require('./grok-blog.cjs');
-const { createGemini, createEditorial, validAudit, grokAudit, assessRecipeSources, validateRecipeStructure } = require('./editorial-quality.cjs');
+const { createGemini, createEditorial, validAudit, grokAudit, normalizeSafeArticle, assessRecipeSources, validateRecipeStructure } = require('./editorial-quality.cjs');
 
 // ─── Environment & model selection ───────────────────────────────────────────
 
@@ -420,8 +420,8 @@ CRITICAL: Source snippets are not complete, tested recipes. Never make up ingred
 - Write a complete RECIPE only when a single source excerpt documents ingredient quantities plus a method. Never write a stand-alone TECHNIQUE NOTE in the Recipe slot.
 - Use <h2>Ingredients</h2><ul> with at least three distinct measured ingredients and <h2>Method</h2><ol> with at least three steps. Keep units and actual amounts supported by the SAME source; do not combine different published recipes into one formula.
 - If quantities or preparation instructions are not supported, do not improvise plausible values, time, temperature or yield; the research gate should skip that topic.
-- Describe useful observable cues that follow from the evidence, and never imply Beiai Baking personally tested the formula.
-- Use Celsius and Fahrenheit equivalents only when an actual, sourced temperature is available.
+- Include observable cues only where supported; do not invent them to fill space, and never imply Beiai Baking personally tested the formula.
+- If a temperature has an explicit unit, include an accurate equivalent rounded appropriately; never infer the unit of a truncated or ambiguous temperature. If essential baking details are missing, reject the formula.
 - No generic praise, invented provenance, unsupported food-safety/storage claims, or filler.
 
 BANNED WORDS: ${BANNED_WORDS.join(', ')}
@@ -528,8 +528,9 @@ async function tavilySearch(query, domains = [], advancedRecipe = false) {
     include_answer: false,
   };
   if (domains.length) body.include_domains = domains;
+  if (domains === NEWS_SEARCH_DOMAINS) body.include_published_date = true;
   const data = await fetchSearchWithRetry(body);
-  const sources = collectSources(data.results, domains, advancedRecipe ? 2400 : 650);
+  const sources = collectSources(data.results, domains, advancedRecipe ? 4500 : 1200);
   if (!sources.length) return null;
   const context = sources.map((r, i) =>
     `[SOURCE ${i + 1}] ${r.title}\nURL: ${r.url}\nPublished: ${r.published_date || 'not provided'}\nSnippet (unverified search excerpt): ${r.content}`
@@ -647,7 +648,7 @@ function validateGeneratedPost(post, type, publishedDate) {
   if (!post || typeof post !== 'object' || Array.isArray(post)) return ['AI response must be a JSON object'];
   if (typeof post.title !== 'string' || !post.title.trim() || post.title.length > 80) errors.push('invalid title');
   if (typeof post.excerpt !== 'string' || !post.excerpt.trim() || post.excerpt.length > 180) errors.push('invalid excerpt');
-  if (typeof post.content !== 'string' || post.content.trim().split(/\s+/).length < 120) errors.push('content too short');
+  if (typeof post.content !== 'string' || post.content.replace(/<[^>]*>/g,' ').trim().split(/\s+/).length < (type==='recipe'?100:120)) errors.push('content too short');
   if (post.type !== type) errors.push(`wrong type (expected ${type})`);
   if (post.published_date !== publishedDate) errors.push('published_date differs from scheduled date');
   if (typeof post.content === 'string') {
@@ -671,7 +672,7 @@ function escapeHtml(text) {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 function attachReferenceLinks(post, sources) {
-  const refs = (sources || []).slice(0, 3);
+  const refs = (sources || []).slice(0, 4);
   if (!refs.length) return;
   const links = refs.map(s => `<li><a href="${escapeHtml(s.url)}" rel="noopener noreferrer">${escapeHtml(s.title)}</a>${s.published_date ? ` (${escapeHtml(s.published_date)})` : ''}</li>`);
   post.content = String(post.content || '').trim() + '\n<h2>Source material</h2><ul>' + links.join('') + '</ul>';
@@ -703,6 +704,39 @@ async function reviewedArticle({type,system,user,date,product,generated}) {
   });
 }
 
+function sourceContext(sources) {
+  return sources.map((r,i)=>'[SOURCE '+(i+1)+'] '+r.title+'\nURL: '+r.url+'\nPublished: '+(r.published_date||'not provided')+'\nExcerpt (unverified): '+r.content).join('\n\n---\n\n');
+}
+function rememberResearch(type,date,research) {
+  (report.research_attempts ||= []).push({type,date,query:research.query,sources:research.sources.map(({title,url,published_date})=>({title,url,published_date}))});
+}
+// A recent publication date is a candidate screen, not proof of the event date.
+// Undated official event listings may qualify only with an explicit upcoming date.
+function hasUpcomingDate(text, plannedDate) {
+  const months='January February March April May June July August September October November December'.split(' ');
+  const month=months.map(x=>x.slice(0,3)+'(?:'+x.slice(3)+')?').join('|');
+  const re=new RegExp('(?:\\b('+month+')\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:\\s*[–—-]\\s*\\d{1,2})?,?\\s+(20\\d{2})|\\b(\\d{1,2})(?:st|nd|rd|th)?(?:\\s*[–—-]\\s*\\d{1,2})?\\s+('+month+')\\.?\\s+(20\\d{2}))','gi');
+  const base=Date.parse(plannedDate+'T00:00:00Z');
+  for(const m of String(text).matchAll(re)){
+    const name=m[1]||m[5],day=Number(m[2]||m[4]),year=Number(m[3]||m[6]);
+    const mo=months.findIndex(x=>x.toLowerCase().startsWith(name.toLowerCase()));
+    const d=new Date(Date.UTC(year,mo,day));
+    if(d.getUTCMonth()===mo&&d.getUTCDate()===day&&d.getTime()>=base&&d.getTime()<=base+180*86400000)return true;
+  }
+  return false;
+}
+function filterNewsResearch(found,plannedDate) {
+  if(!found)return null;
+  const base=Date.parse(plannedDate+'T00:00:00Z');
+  const sources=found.sources.filter(s=>{
+    const pub=s.published_date?Date.parse(s.published_date):NaN;
+    if(Number.isFinite(pub)&&pub>base)return false;
+    const recent=Number.isFinite(pub)&&pub>=base-90*86400000;
+    const upcoming=hasUpcomingDate(s.title+' '+s.content,plannedDate);
+    return recent||upcoming;
+  });
+  return sources.length?{...found,sources,context:sourceContext(sources)}:null;
+}
 async function generateNews(monthLabel, publishedDate, memory, usedQueries) {
   console.log(`  [news] ${monthLabel}...`);
 
@@ -713,22 +747,26 @@ async function generateNews(monthLabel, publishedDate, memory, usedQueries) {
 
   const searchQueries = [
     `${baseQuery} ${monthLabel}`,
-    `${baseQuery} ${new Date().getUTCFullYear() - 1} ${new Date().getUTCFullYear()}`,
-    baseQuery,
-    `baking industry news professional bakers ${new Date().getUTCFullYear()}`,
-    `pastry competition bakery trade news ${new Date().getUTCFullYear()}`,
-    `bakery association training competition pastry ${new Date().getUTCFullYear()}`,
+    `${baseQuery} latest ${publishedDate.slice(0,4)} ${Number(publishedDate.slice(0,4))+1}`,
+    `${baseQuery} recent announcement ${monthLabel}`,
   ];
 
   let research = null;
   for (const q of searchQueries) {
-    try { research = await tavilySearch(q, NEWS_SEARCH_DOMAINS); if (research) break; }
+    try {
+      const found=await tavilySearch(q, NEWS_SEARCH_DOMAINS);
+      research=filterNewsResearch(found,publishedDate);
+      (report.news_source_checks ||= []).push({query:q,planned_date:publishedDate,found:found?.sources.length||0,accepted:research?.sources.length||0});
+      if(research)break;
+    }
     catch (e) { console.warn(`  [news] search failed: ${e.message}`); }
     await sleep(1000);
   }
   if (!research) { console.warn(`  [news] no attributable sources, skipping`); return null; }
 
+  rememberResearch('news',publishedDate,research);
   const userPrompt = `
+Scheduled publication: ${publishedDate}. Treat this date as the present for the article.
 Baking industry sources from around ${monthLabel}:
 
 ${research.context}
@@ -739,11 +777,11 @@ attribute specific claims to that source. If publication dates are absent, do no
 that an event happened recently merely because the query contains the current year.
 
 Write one focused industry note for Beiai Baking. Requirements:
-- Attribute specific claims to the supplied named SOURCES. If excerpts cannot establish a dated fact, write a cautious general observation or skip the assertion.
+- Report a current development or a genuinely upcoming event. Compare its full date (including year) with the scheduled publication date. An old event is past, even if its source uses future tense. If a source includes several editions, choose only the correct edition; past editions may be background. Never present an old announcement as new. Attribute specific claims to named sources. Omit unsupported details without mentioning prompts or excerpts to readers.
 - Explain consequences or practical takeaways for bakers without inventing data.
 - Keep an objective headline reflecting only the evidence in the excerpts.
 - Never invent dates, winners, statistics, quotes, future predictions or first-person reporting.
-- 220–300 words of content in HTML <p> paragraphs, with optional <h2> heading.
+- Aim for 160–300 words of content (minimum 120); factual accuracy is more important than length. Use HTML <p> paragraphs, with optional <h2> heading.
 - Do not include source links yourself; these will be attached from the research list.
 - No formulaic summary or call to action.
 
@@ -799,7 +837,7 @@ async function generateRecipe(monthLabel, publishedDate, memory, usedAngles, tre
     try{
       const found=await tavilySearch(dish+' complete recipe measured ingredients quantities step by step',RECIPE_SEARCH_DOMAINS,true);
       const narrowed=relevantResearch(found,dish);
-      if(narrowed&&screen(dish,narrowed)){research=narrowed;recipeFocus=dish;angle={cuisine:'pastry',query:dish};}
+      if(narrowed&&screen(dish,narrowed)){research=narrowed;recipeFocus=dish;angle={cuisine:'pastry',query:dish};for(const [c,name] of Object.entries(RECIPE_DISHES))if(name.toLowerCase()===dish.toLowerCase())usedAngles.add(c);}
       else checks.push({topic:dish,query:found?.query||null,accepted:false,reason:narrowed?'formula_not_found':'product_not_in_sources'});
     }catch(e){console.warn('  [recipe] trend search unavailable: '+String(e?.code||e?.name||'search_error'));}
     if(!research){console.warn('  [recipe] no supported measured trend recipe; trying named evergreen recipes');chosenTrend=null;}
@@ -825,6 +863,11 @@ async function generateRecipe(monthLabel, publishedDate, memory, usedAngles, tre
   }
   if(!research){console.warn('  [recipe] no source excerpt with measured ingredients and method; no recipe generated');return null;}
 
+  // Physically isolate one formula for the writer, reviewer and displayed link.
+  const selected=assessRecipeSources(research).selected;
+  if(!selected)return null;
+  research={...research,sources:[selected],context:sourceContext([selected])};
+  rememberResearch('recipe',publishedDate,research);
   const userPrompt = `
 ${angle.cuisine} baking sources from around ${monthLabel}:
 
@@ -832,7 +875,7 @@ ${research.context}
 
 ${chosenTrend ? `Chosen product: ${chosenTrend.product}. The title and article must specifically be about this product. Coverage is a topic-discovery hint, NOT proof of rising Google searches. Do not describe it as viral, #1, or a breakout trend without direct source evidence.` : ''}
 
-Evidence rules: Snippets are unverified excerpts. Use only the measured formula and method actually shown within ONE source. Do not combine sources or invent ingredients, ratios, temperatures, bake times, yields or testing. A partial formula is not sufficient for a publishable Recipe.
+Evidence rules: Exactly ONE source is supplied. Use only the measured formula and method actually shown there. Do not combine sources or invent ingredients, ratios, temperatures, bake times, yields or testing. A partial formula is not sufficient for a publishable Recipe.
 - Do not extrapolate a quoted bake-time range to new pan sizes or portions; do not invent mixing order or causal failure mechanisms that the excerpts do not describe.
 - If the excerpts do not support a concrete sequence, stop rather than invent procedural details.
 
@@ -842,10 +885,10 @@ Write a complete, measured ${angle.cuisine} recipe for Beiai Baking.
 Specific required dish: ${recipeFocus}. Do not switch to another cake or dish.
 - Use <h2>Ingredients</h2><ul><li>...</li></ul> with each line containing a source-supported amount, and <h2>Method</h2><ol><li>...</li></ol> with at least three concrete steps.
 - Support all amounts and critical instructions with the same cited formula. NEVER create a Technique Note in the Recipe slot.
-- Describe visual or texture cues in every step, keeping the process actionable.
+- Include visual or texture cues only if supported by the selected source. Preserve its actual sequence; do not add generic recipe steps or change the mixing method.
 - Do not invent storage advice, yields or any claims that Beiai Baking tested the process.
 - Do not force a seasonal hook into an evergreen dish, and never make unverified seasonal availability claims.
-- 260–350 words, HTML body with headings and numbered steps; no links (they are added later).
+- Aim for 180–350 words when supported; a complete shorter recipe of at least 100 words is acceptable. No padding. HTML body with headings and numbered steps; no links (they are added later).
 
 Return exactly this JSON:
 {
@@ -886,6 +929,10 @@ async function generateBlog(monthLabel, publishedDate, memory, availableTopics, 
   if (!chosenTrend && eligible.length === 0) { console.warn('  [blog] no evergreen topics remain, skipping'); return null; }
   const topic = chosenTrend ? chosenTrend.blog_question : pickRandom(eligible);
   if (!chosenTrend) availableTopics.splice(availableTopics.indexOf(topic), 1);
+  if(!chosenTrend){
+    try{research=await tavilySearch(topic+' baking technique',RECIPE_SEARCH_DOMAINS);}catch(e){console.warn('  [blog] evergreen research unavailable');}
+  }
+  if(research)rememberResearch('blog',publishedDate,research);
   const mood = pickRandom(NOVA_MOODS);
   const fmt = pickRandom(FORMATTING_MODES);
 
@@ -893,20 +940,20 @@ async function generateBlog(monthLabel, publishedDate, memory, availableTopics, 
 Write an editorial blog post for Beiai Baking in Nova's recognizable voice.
 Topic: "${topic}"
 ${chosenTrend ? `Required focus pastry: ${chosenTrend.product}. Discuss a concrete technique or failure mode for this pastry, not a broad generic trend recap. Never claim verified search volume or that it is the hottest product.
-Supporting technique excerpts (unverified, do not fabricate facts):
-${research.context}` : ''}
+` : ''}
+${research ? 'Supporting technique excerpts (unverified):\n'+research.context : 'No supporting excerpts. Use only cautious general observations and low-risk hypothetical comparisons; avoid precise technical claims.'}
 Scheduled publication: ${publishedDate} (${monthLabel})
 
 ${localSeasonEditorialRules(publishedDate)}
 
 Voice direction:
 - Keep Nova's recognizable practical, warm, opinionated style, without fabricating biography or personal events.
-- Explore a technique trade-off and at least two observable cues (texture, timing, appearance, tool choice).
+- Explore one useful technique trade-off and supported observable cues. Do not invent mechanisms, exact percentages, adjustments, temperatures or ratios. Remove unsupported numbers entirely; if evidence is thin, choose a narrower qualitative explanation.
 - Use hypothetical examples clearly labelled as such; do not claim to have experienced them.
 - Past travel or internships are private background information, not article material. Never present them as present-day life or invent autobiography.
 - No customer anecdotes, teaching memories, travel memories, invented testing, credentials or fabricated dates.
 - An all-season topic should remain all-season unless temperature or humidity genuinely matters.
-- 250–330 words of simple HTML paragraphs; end with a useful concrete distinction, not motivational filler.
+- Aim for 180–330 words (minimum 120) of simple HTML paragraphs; end with a useful concrete distinction, not motivational filler.
 
 Return exactly this JSON:
 {
@@ -922,16 +969,16 @@ Return exactly this JSON:
   let fallbackResult=null;
   const initial = await generateGrokOrFallback({
     apiKey:GROK_API_KEY,system:blogSystem,user:userPrompt,date:publishedDate,
-    fallbackModel:'gemini-official',report,
+    fallbackModel:'gemini-official',report,validatePost:p=>validate(normalizeSafeArticle(p)),
     fallback:async()=>{
       fallbackResult=await editorial.geminiBlog({system:blogSystem,user:userPrompt,validate});
       return fallbackResult.value;
     },
   });
-  const generated={value:initial,model:fallbackResult?.model || report.model_routing?.at(-1)?.used_model || 'grok-4.7',provider:fallbackResult?'gemini':'grok',
+  const generated={value:normalizeSafeArticle(initial),model:fallbackResult?.model || report.model_routing?.at(-1)?.used_model || 'grok-4.7',provider:fallbackResult?'gemini':'grok',
     revise:async u=>fallbackResult
       ? (await editorial.geminiBlog({system:blogSystem,user:u,validate})).value
-      : (await requestGrok({apiKey:GROK_API_KEY,system:blogSystem,user:u,date:publishedDate,maxTokens:6000})).post,
+      : normalizeSafeArticle((await requestGrok({apiKey:GROK_API_KEY,system:blogSystem,user:u,date:publishedDate,maxTokens:6000})).post),
   };
   if(fallbackResult) {
     const route=report.model_routing?.at(-1);
@@ -945,10 +992,9 @@ Return exactly this JSON:
       if (!productNamedInPost(post, chosenTrend.product)) {
         throw new Error(`Trend blog did not focus on requested pastry: ${chosenTrend.product}`);
       }
-      attachReferenceLinks(post, research.sources);
-      rememberSources(post, 'blog', research.query, research.sources);
       report.trend_discovery.used_blog = chosenTrend.product;
     }
+    if(research){attachReferenceLinks(post,research.sources);rememberSources(post,'blog',research.query,research.sources);}
     saveMemory(post);
   }
   return post;
@@ -1008,6 +1054,21 @@ async function sendToReceiver(posts) {
 
 // ─── Runs ─────────────────────────────────────────────────────────────────────
 
+async function tryWeeklyTopic(type,first,second) {
+  let firstReason;
+  try{const post=await first();if(post)return post;firstReason='no_supported_topic';}
+  catch(e){
+    if(e.blocked||!/^quality_held_(?:editorial_rejection|revision_not_passed|independent_rejection|invalid_draft)$/.test(e.code||''))throw e;
+    firstReason=e.code;
+    const last=report.quality_reviews?.at(-1);
+    // A safety or fabricated-evidence critical finding remains a hard stop.
+    if(last?.rounds?.some(r=>[...r.issues,...(r.independent?.issues||[])].some(i=>i.severity==='critical')))throw e;
+  }
+  (report.topic_retries ||= []).push({type,reason:firstReason});
+  console.warn('  ['+type+'] trying one different topic after '+firstReason);
+  return second();
+}
+
 async function runWeekly() {
   console.log('[auto-generate] Weekly run (staggered UTC schedule, drafts until publish)...');
   const weekMonday = upcomingWeekMondayMidnightUtc(new Date());
@@ -1035,21 +1096,21 @@ async function runWeekly() {
     await sleep(2000);
     try {
       if (p.type === 'news') {
-        const post = await generateNews(p.month, p.ymd, memory, usedQ);
+        const post = await tryWeeklyTopic('news',()=>generateNews(p.month,p.ymd,memory,usedQ),()=>generateNews(p.month,p.ymd,memory,usedQ));
         if (post) {
           post.published = false;
           post.scheduled_publish_at = p.slot.toISOString();
           posts.push(post);
         }
       } else if (p.type === 'recipe') {
-        const post = await generateRecipe(p.month, p.ymd, memory, usedA, recipeTrend);
+        const post = await tryWeeklyTopic('recipe',()=>generateRecipe(p.month,p.ymd,memory,usedA,recipeTrend),()=>generateRecipe(p.month,p.ymd,memory,usedA));
         if (post) {
           post.published = false;
           post.scheduled_publish_at = p.slot.toISOString();
           posts.push(post);
         }
       } else {
-        const post = await generateBlog(p.month, p.ymd, memory, topics, blogTrend);
+        const post = await tryWeeklyTopic('blog',()=>generateBlog(p.month,p.ymd,memory,topics,blogTrend),()=>generateBlog(p.month,p.ymd,memory,topics));
         if (post) {
           post.published = false;
           post.scheduled_publish_at = p.slot.toISOString();

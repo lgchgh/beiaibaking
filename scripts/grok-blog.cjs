@@ -17,7 +17,7 @@ async function requestGrok({apiKey,system,user,date,maxTokens=4000,fetchImpl=glo
   }
   if (!res.ok) throw issue(`http_${res.status}`,[408,429,500,502,503,504].includes(res.status));
   let data;
-  try {data=await res.json();} catch {throw issue('invalid_response_json',true);}
+  try {data=await res.json();} catch(e) {if(['TimeoutError','AbortError'].includes(e?.name)){const ex=issue('timeout_120s',true);ex.elapsed_ms=Date.now()-started;ex.error_name=e.name;throw ex;}throw issue('invalid_response_json',true);}
   const choice=data?.choices?.[0], message=choice?.message, finish=choice?.finish_reason||'unknown';
   if(message?.refusal || finish==='content_filter') throw issue('refused_or_filtered',false,true);
   if(finish!=='stop'||message?.tool_calls?.length||message?.function_call||typeof message?.content!=='string'||!message.content.trim()) throw issue('unusable_response_'+(['length','tool_calls','stop','unknown'].includes(finish)?finish:'other'),true);
@@ -25,11 +25,13 @@ async function requestGrok({apiKey,system,user,date,maxTokens=4000,fetchImpl=glo
   if(!validate(post,date)) throw issue('invalid_article_fields',true);
   return {post,model:typeof data.model==='string'?data.model:MODEL,usage:{prompt_tokens:data?.usage?.prompt_tokens??null,completion_tokens:data?.usage?.completion_tokens??null}};
 }
-async function generateGrokOrFallback({apiKey,system,user,date,fallbackModel,report,fallback,fetchImpl,sleep=(ms)=>new Promise(r=>setTimeout(r,ms))}) {
- const route={type:'blog',primary:MODEL,attempts:[],used_model:null,status:'running'}; (report.model_routing ||= []).push(route);
- for(let n=1;n<=2;n++) {
-   try {const r=await requestGrok({apiKey,system,user,date,maxTokens:n===1?4000:6000,fetchImpl}); route.attempts.push({attempt:n,model:MODEL,result:'ok',usage:r.usage}); route.used_model=r.model;route.status='generated'; console.log('[blog-model] Grok generated JSON');return r.post;}
-   catch(e) {const why=e.code||'request_error';route.attempts.push({attempt:n,model:MODEL,issue:why,...(e.elapsed_ms?{elapsed_ms:e.elapsed_ms}:{}),...(e.error_name?{error_name:e.error_name}:{})});console.warn(`[blog-model] ${MODEL} attempt ${n}: ${why}${e.error_name?' ('+e.error_name+')':''}${e.elapsed_ms?' after '+e.elapsed_ms+'ms':''}`);if(e.blocked){route.status='failed';throw e;}if(!e.retryable||n===2)break;await sleep(1500);}
+async function generateGrokOrFallback({apiKey,system,user,date,fallbackModel,report,fallback,fetchImpl,validatePost=()=>true,sleep=(ms)=>new Promise(r=>setTimeout(r,ms))}) {
+ const previouslyTimedOut=(report.model_routing||[]).some(r=>r.type==='blog'&&r.date===date&&r.attempts?.some(a=>a.issue==='timeout_120s'));
+ const route={type:'blog',date,primary:MODEL,attempts:[],used_model:null,status:'running'}; (report.model_routing ||= []).push(route);
+ if(previouslyTimedOut) route.attempts.push({model:MODEL,issue:'skipped_after_timeout_for_slot'});
+ for(let n=1;!previouslyTimedOut&&n<=2;n++) {
+   try {const r=await requestGrok({apiKey,system,user,date,maxTokens:n===1?4000:6000,fetchImpl}); if(!validatePost(r.post))throw issue('invalid_article_fields',true); route.attempts.push({attempt:n,model:MODEL,result:'ok',usage:r.usage}); route.used_model=r.model;route.status='generated'; console.log('[blog-model] Grok generated JSON');return r.post;}
+   catch(e) {const why=e.code||'request_error';route.attempts.push({attempt:n,model:MODEL,issue:why,...(e.elapsed_ms?{elapsed_ms:e.elapsed_ms}:{}),...(e.error_name?{error_name:e.error_name}:{})});console.warn(`[blog-model] ${MODEL} attempt ${n}: ${why}${e.error_name?' ('+e.error_name+')':''}${e.elapsed_ms?' after '+e.elapsed_ms+'ms':''}`);if(e.blocked){route.status='failed';throw e;}if(why==='timeout_120s'||!e.retryable||n===2)break;await sleep(1500);}
  }
  console.warn(`[blog-model] fallback ${MODEL} -> ${fallbackModel}`);route.fallback_model=fallbackModel;
  try { const post=await fallback(); if(!validate(post,date))throw issue('invalid_fallback_fields');route.used_model=fallbackModel;route.status='generated';return post;}
