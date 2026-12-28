@@ -25,7 +25,7 @@
   <meta name="twitter:title" content="Post | Beiai Baking" />
   <meta name="twitter:description" content="Read news, recipes and blog posts from Beiai Baking." />
   <meta name="twitter:image" content="https://www.beiaibaking.net/assets/images/logo.png" />
-  <meta name="robots" content="index, follow, max-image-preview:large" />
+  <meta name="robots" content="noindex, follow" />
   <meta name="theme-color" content="#8b4513" />
   <meta name="impact-site-verification" value="e1b99206-0a4e-4239-830c-7b0739adcfd0" />
   <script type="application/ld+json" id="seo-page-jsonld">
@@ -85,7 +85,7 @@
     <section class="container" style="padding: 48px 2rem 24px;">
       <div class="reading-column">
         <div class="post-back"><a id="postBackLink" href="blog.html">← Back to Share</a></div>
-        <div id="postContainer">
+        <div id="postContainer" data-post-state="template" data-post-type="">
           <p id="postLoading">Loading...</p>
           <div id="postContent" style="display:none">
             <h1 id="postTitle"></h1>
@@ -137,8 +137,8 @@
   <script>
   (function() {
     var params = new URLSearchParams(window.location.search);
-    var slug = params.get('slug');
-    var id = params.get('id');
+    var slug = (params.get('slug') || '').trim();
+    var id = (params.get('id') || '').trim();
     var typeFromUrl = params.get('type');
     var loading = document.getElementById('postLoading');
     var content = document.getElementById('postContent');
@@ -161,6 +161,27 @@
       }
     }
 
+    // Published HTML is already complete. Do not re-fetch or overwrite it.
+    function prepareImages(bodyEl) {
+      if (!bodyEl) return;
+      bodyEl.querySelectorAll('img').forEach(function (img) {
+        var raw = img.getAttribute('src');
+        if (!raw) return;
+        try {
+          var u = new URL(raw, window.location.href);
+          if (u.origin !== window.location.origin) img.setAttribute('referrerpolicy', 'no-referrer');
+        } catch (e) { /* ignore */ }
+      });
+    }
+    var container = document.getElementById('postContainer');
+    var state = container.getAttribute('data-post-state');
+    if (state === 'published') {
+      applyBackLink(container.getAttribute('data-post-type'));
+      prepareImages(document.getElementById('postBody'));
+      return;
+    }
+    if (state === 'invalid' || state === 'unavailable') return;
+
     if (validShareType(typeFromUrl)) applyBackLink(typeFromUrl);
 
     if (!slug && !id) {
@@ -169,18 +190,23 @@
       return;
     }
 
-    var url = '/api/posts/' + (id || encodeURIComponent(slug));
+    var url = '/api/posts/' + encodeURIComponent(id || slug);
     fetch(url)
       .then(function(r) { return r.ok ? r.json() : null; })
       .then(function(post) {
         loading.style.display = 'none';
+        // The server's 404 stays authoritative for published content.
+        // Keep the existing login-protected draft preview when available.
+        if (state === 'missing' && post && post.published !== false) post = null;
         if (post) {
+          error.style.display = 'none';
           if (!validShareType(typeFromUrl)) applyBackLink(post.type);
           var SITE = 'https://www.beiaibaking.net';
           var slugParam = post.slug || slug || '';
           var typeParam = (post.type || typeFromUrl || 'blog').toLowerCase();
           if (!validShareType(typeParam)) typeParam = 'blog';
-          var pageUrl = SITE + '/post.html?slug=' + encodeURIComponent(slugParam) + '&type=' + encodeURIComponent(typeParam);
+          var selector = slugParam ? 'slug=' + encodeURIComponent(slugParam) : 'id=' + encodeURIComponent(post.id || id);
+          var pageUrl = SITE + '/post.html?' + selector + '&type=' + encodeURIComponent(typeParam);
           function setMetaProp(p, v) {
             var m = document.querySelector('meta[property="' + p + '"]');
             if (m) m.setAttribute('content', v);
@@ -283,17 +309,7 @@
           document.getElementById('postDate').textContent = (post.published_at || post.created_at) ? new Date(post.published_at || post.created_at).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }) : '';
           var bodyEl = document.getElementById('postBody');
           bodyEl.innerHTML = postContent;
-          // Third-party hotlinking: some hosts block requests with a foreign Referer; Google is often unreachable in some regions.
-          bodyEl.querySelectorAll('img').forEach(function (img) {
-            var raw = img.getAttribute('src');
-            if (!raw) return;
-            try {
-              var u = new URL(raw, window.location.href);
-              if (u.origin !== window.location.origin) {
-                img.setAttribute('referrerpolicy', 'no-referrer');
-              }
-            } catch (e) { /* ignore */ }
-          });
+          prepareImages(bodyEl);
           content.style.display = 'block';
         } else {
           error.style.display = 'block';

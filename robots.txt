@@ -2,6 +2,13 @@
 User-agent: *
 Allow: /
 Allow: /api/sitemap
+# Public JSON needed to render the visible website.
+Allow: /api/posts?published=true&
+Allow: /api/posts?published=true$
+Allow: /api/gallery?category=
+Allow: /api/gallery?home=
+Allow: /api/gallery?paged=
+Allow: /api/content?page=
 Disallow: /admin
 Disallow: /api/
 

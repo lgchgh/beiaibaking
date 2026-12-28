@@ -190,7 +190,10 @@ module.exports = async (req, res) => {
     return require('../lib/publishScheduledCron')(req, res);
   }
 
-  if (req.method === 'GET') return handleGet(req, res);
+  if (req.method === 'GET') {
+    res.setHeader('X-Robots-Tag', 'noindex');
+    return handleGet(req, res);
+  }
   if (req.method === 'DELETE') return handleDelete(req, res);
   if (req.method === 'POST') {
     if (readCronSecretFromRequest(req)) {

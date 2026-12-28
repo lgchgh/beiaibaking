@@ -176,6 +176,7 @@
     </section>
     <section class="container" style="padding: 0 2rem 64px;">
       <div id="shareContent" class="reading-column">
+        <p style="margin: 0 0 1rem"><a href="/article-archive.html">Browse the complete article archive</a></p>
         <ul class="share-list" id="shareList"></ul>
         <p class="share-empty" id="shareEmpty" style="display:none">No posts yet.</p>
       </div>
@@ -302,7 +303,7 @@
             emptyEl.style.display = 'block';
             return;
           }
-          var rows = data.items;
+          var rows = data.items.filter(function(p) { return p && typeof p.slug === 'string' && p.slug.trim(); });
           listEl.innerHTML = rows
             .map(function (p) {
               var href =

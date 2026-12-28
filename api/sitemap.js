@@ -22,6 +22,7 @@ const STATIC_PAGES = [
   { path: '/', changefreq: 'weekly', priority: '1.0' },
   { path: '/gallery.html', changefreq: 'weekly', priority: '0.9' },
   { path: '/blog.html', changefreq: 'weekly', priority: '0.85' },
+  { path: '/article-archive.html', changefreq: 'weekly', priority: '0.7' },
   { path: '/about.html', changefreq: 'monthly', priority: '0.8' },
   { path: '/contact.html', changefreq: 'monthly', priority: '0.75' },
   { path: '/decorated-cakes.html', changefreq: 'monthly', priority: '0.65' },
@@ -100,8 +101,7 @@ function buildXml(postRows, galleryRows) {
       ? String(row.type).toLowerCase()
       : 'blog';
     const loc = `${ORIGIN}/post.html?slug=${encodeURIComponent(slug)}&type=${encodeURIComponent(type)}`;
-    const ts = row.published_at || row.updated_at || row.created_at;
-    const lastmod = safeLastmod(ts);
+    const lastmod = [row.published_at, row.updated_at, row.created_at].map(safeLastmod).filter(Boolean).sort().pop();
     body += '  <url>';
     body += `<loc>${xmlEsc(loc)}</loc>`;
     if (lastmod) body += `<lastmod>${lastmod}</lastmod>`;
@@ -139,7 +139,7 @@ module.exports = async (req, res) => {
     `;
       postRows = postsR.rows || [];
     } catch (e) {
-      console.error('sitemap: skipping post URLs (database error), static pages only', e.message || e);
+      throw e;
     }
 
     try {
@@ -164,13 +164,8 @@ module.exports = async (req, res) => {
     }
     return sendXml(res, body);
   } catch (e) {
-    console.error('sitemap: fatal, serving static URLs only', e.message || e);
-    try {
-      return sendXml(res, buildXml([], []));
-    } catch (e2) {
-      console.error('sitemap: fallback failed', e2.message || e2);
-      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-      return res.end('Sitemap error');
-    }
+    console.error('sitemap: temporarily unavailable', e.message || e);
+    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Retry-After': '300' });
+    return res.end(req.method === 'HEAD' ? undefined : 'Sitemap temporarily unavailable');
   }
 };

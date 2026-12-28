@@ -109,7 +109,10 @@ async function handlePut(req, res) {
 }
 
 module.exports = async (req, res) => {
-  if (req.method === 'GET') return handleGet(req, res);
+  if (req.method === 'GET') {
+    res.setHeader('X-Robots-Tag', 'noindex');
+    return handleGet(req, res);
+  }
   if (req.method === 'PUT') return handlePut(req, res);
   res.status(405).json({ error: 'Method not allowed' });
 };
