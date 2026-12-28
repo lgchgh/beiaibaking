@@ -63,7 +63,7 @@
   ],
   "rewrites": [
     { "source": "/post.html", "destination": "/api/post-page" },
-    { "source": "/article-archive.html", "destination": "/api/article-archive" },
+    { "source": "/article-archive.html", "destination": "/api/post-page?__archive=1" },
     { "source": "/sitemap.xml", "destination": "/api/sitemap" },
     { "source": "/api/publish-scheduled", "destination": "/api/posts?__publishDue=1" },
     { "source": "/api/logout", "destination": "/api/login?__action=logout" },
